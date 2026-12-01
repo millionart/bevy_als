@@ -9673,7 +9673,8 @@ fn apply_character_overlap_impulses(
 fn apply_character_impact_forces(
     mut impacts: MessageReader<SourceCharacterImpact>,
     owners: Query<&ColliderOf>,
-    mut bodies: Query<(&RigidBody, Forces, Has<RigidBodyDisabled>)>,
+    // ALS capsules use dynamic bodies for contacts but are driven by character movement.
+    mut bodies: Query<(&RigidBody, Forces, Has<RigidBodyDisabled>), Without<AlsCharacter>>,
 ) {
     if !crate::als::movement_constants::ENABLE_PHYSICS_INTERACTION {
         return;

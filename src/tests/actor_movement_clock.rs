@@ -42,6 +42,70 @@ fn update_for(app: &mut App, milliseconds: u64) {
 }
 
 #[test]
+fn faster_character_catches_up_without_launching_the_leader() {
+    let mut app = headless_app();
+    let step = Duration::from_secs_f32(1.0 / 60.0);
+    app.add_plugins(bevy_als::AlsPlugin)
+        .insert_resource(Time::<Fixed>::from_duration(step))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(step));
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::cuboid(400.0, 0.2, 400.0),
+        Transform::from_xyz(0.0, -0.1, 0.0),
+    ));
+    let settings = AlsMovementParams::default();
+    let params = app
+        .world_mut()
+        .resource_mut::<Assets<AlsMovementParams>>()
+        .add(settings.clone());
+    let [rear, leader] = [0.0, 2.0].map(|x| {
+        let mut bundle = AlsCharacterBundle::new(
+            params.clone(),
+            &mut app
+                .world_mut()
+                .resource_mut::<Assets<AlsControlSchemeConfig>>(),
+            initial_als_control_scheme_config(&settings),
+        );
+        bundle.transform = Transform::from_xyz(x, 1.05, -38.0);
+        app.world_mut().spawn(bundle).id()
+    });
+    app.finish();
+    app.cleanup();
+    for _ in 0..15 {
+        app.update();
+    }
+    for (entity, amount, sprint) in [(rear, 0.55, true), (leader, 0.60, false)] {
+        let mut command = app.world_mut().get_mut::<AlsInputCommand>(entity).unwrap();
+        command.move_dir = Vec2::X * amount;
+        command.sprint_held = sprint;
+    }
+    let speed_limit = settings.speeds.standing.max_sprint_speed;
+    let mut closest_gap = f32::INFINITY;
+    for frame in 1..=120 {
+        app.update();
+        let world = app.world();
+        for entity in [rear, leader] {
+            let velocity = world.get::<LinearVelocity>(entity).unwrap().0;
+            assert!(
+                velocity.length() <= speed_limit,
+                "frame={frame} actor={entity} velocity={velocity:?}"
+            );
+            assert_eq!(
+                world.get::<LocomotionState>(entity),
+                Some(&LocomotionState::Grounded),
+                "frame={frame} actor={entity}"
+            );
+        }
+        let gap = world.get::<Position>(leader).unwrap().x - world.get::<Position>(rear).unwrap().x;
+        closest_gap = closest_gap.min(gap);
+    }
+    assert!(
+        (0.55..=0.65).contains(&closest_gap),
+        "closest gap={closest_gap}"
+    );
+}
+
+#[test]
 fn playable_character_uses_zero_or_multiple_fixed_physics_steps_per_frame() {
     #[derive(Resource, Default)]
     struct Steps {
