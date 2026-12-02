@@ -74,7 +74,7 @@ fn mesh_rotations(
     rotations
 }
 
-fn blend_local_transform(base: RigTransform, target: RigTransform, weight: f32) -> RigTransform {
+pub(super) fn blend_local_transform(base: RigTransform, target: RigTransform, weight: f32) -> RigTransform {
     if weight == 0.0 {
         return base;
     }
@@ -89,7 +89,7 @@ fn blend_local_transform(base: RigTransform, target: RigTransform, weight: f32) 
     }
 }
 
-fn blend_source_mesh_rotation(base: DQuat, target: DQuat, weight: f32) -> DQuat {
+pub(super) fn blend_source_mesh_rotation(base: DQuat, target: DQuat, weight: f32) -> DQuat {
     if weight == 0.0 {
         return base;
     }
@@ -242,20 +242,7 @@ fn apply_mesh_space_layered_blend_inner(
         } else {
             let source_rotation = source_mesh[index];
             let overlay_rotation = overlay_mesh[index];
-            #[cfg(target_arch = "aarch64")]
-            {
-                let overlay_rotation = if source_rotation.dot(overlay_rotation).is_sign_negative() {
-                    -overlay_rotation
-                } else {
-                    overlay_rotation
-                };
-                let blended = source_rotation * (1.0 - weight) + overlay_rotation * weight;
-                normalize_pose_rotation(blended)
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                source_rotation.lerp(overlay_rotation, weight)
-            }
+            interpolate_mesh_rotation(source_rotation, overlay_rotation, weight)
         };
         output_mesh.push(rotation);
 
@@ -283,6 +270,27 @@ fn apply_mesh_space_layered_blend_inner(
                 bone,
             );
         }
+    }
+}
+
+pub(super) fn interpolate_mesh_rotation(
+    source_rotation: Quat,
+    overlay_rotation: Quat,
+    weight: f32,
+) -> Quat {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let overlay_rotation = if source_rotation.dot(overlay_rotation).is_sign_negative() {
+            -overlay_rotation
+        } else {
+            overlay_rotation
+        };
+        let blended = source_rotation * (1.0 - weight) + overlay_rotation * weight;
+        normalize_pose_rotation(blended)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        source_rotation.lerp(overlay_rotation, weight)
     }
 }
 

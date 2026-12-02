@@ -54,6 +54,7 @@ const GRAPH_LOCAL_NODES: &[TypeId] = &[
     TypeId::of::<SourceGameplayTagBlendNode>(),
     TypeId::of::<SourceGameplayTagInputNode>(),
     TypeId::of::<SourceLayeredBoneBlendNode>(),
+    TypeId::of::<super::BodyLayerBlendNode>(),
     TypeId::of::<SourceLinkedInputPoseNode>(),
     TypeId::of::<SourceMakeDynamicAdditiveNode>(),
     TypeId::of::<SourceMeshSpaceAdditiveNode>(),

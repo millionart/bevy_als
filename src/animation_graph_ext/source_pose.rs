@@ -64,15 +64,19 @@ pub(crate) struct SourceSkeletonLayout {
     pub(crate) virtual_bones: Vec<crate::extensions::source_sequence_player::ResolvedVirtualBone>,
 }
 
+pub(super) fn source_bone_order(skeleton: &Skeleton) -> Vec<BoneId> {
+    let mut order: Vec<_> = skeleton
+        .iter_bone_paths()
+        .map(|(id, path)| (path.parts.len(), id))
+        .collect();
+    order.sort_unstable_by_key(|(depth, bone)| (*depth, bone.animation_target_id().0));
+    order.into_iter().map(|(_, bone)| bone).collect()
+}
+
 impl SourceSkeletonLayout {
     fn new(skeleton: &Skeleton) -> Self {
-        let mut order: Vec<_> = skeleton
-            .iter_bone_paths()
-            .map(|(bone, path)| (path.parts.len(), bone))
-            .collect();
-        order.sort_unstable_by_key(|(depth, bone)| (*depth, bone.animation_target_id().0));
         Self {
-            bones: order.into_iter().map(|(_, bone)| bone).collect(),
+            bones: source_bone_order(skeleton),
             virtual_bones: crate::extensions::source_sequence_player::resolve_virtual_bones(
                 skeleton,
             ),

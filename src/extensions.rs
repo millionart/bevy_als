@@ -174,6 +174,10 @@ pub mod acl_animation;
 pub mod source_sequence_player;
 #[path = "animation_graph_ext/source_slot.rs"]
 pub mod source_slot;
+#[path = "animation_graph_ext/body_layer_blend.rs"]
+pub mod body_layer_blend;
+pub use body_layer_blend::BodyLayerBlendNode;
+
 #[path = "animation_graph_ext/source_stop_nodes.rs"]
 pub mod source_stop_nodes;
 #[path = "animation_graph_ext/state_label_event.rs"]
@@ -484,6 +488,7 @@ impl Plugin for AlsExtPlugin {
             .register_type::<SourceEnumPoseBlendNode>()
             .register_type::<SourceBranchFilter>()
             .register_type::<SourceLayeredBoneBlendNode>()
+            .register_type::<BodyLayerBlendNode>()
             .register_type::<SourceTwoWayBlendNode>()
             .register_type::<ControlRigBoundaryNode>()
             .register_type::<ReferenceMeshDifferenceNode>()

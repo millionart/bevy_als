@@ -362,6 +362,9 @@ pub fn node_context_state(
     {
         return Some(&state.context);
     }
+    if let Some(state) = state.downcast_ref::<super::body_layer_blend::BodyLayerState>() {
+        return Some(&state.context);
+    }
     state
         .downcast_ref::<InterruptibleFsmState>()
         .map(|state| state.context.as_ref())

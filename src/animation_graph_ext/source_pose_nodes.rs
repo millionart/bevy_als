@@ -319,6 +319,9 @@ pub(crate) fn cached_update_branch_weights(
     {
         return blend.cached_pose_input_weights(ctx).map(Some);
     }
+    if node.try_inner_downcast_ref::<super::BodyLayerBlendNode>().is_some() {
+        return super::BodyLayerBlendNode::cached_weights(ctx).map(Some);
+    }
     if let Some(slot) = node.try_inner_downcast_ref::<crate::extensions::SourceSlotNode>() {
         let (_, _, _, source_weight) = slot.update_weights(ctx)?;
         return Ok(Some(vec![("Source".into(), source_weight)]));

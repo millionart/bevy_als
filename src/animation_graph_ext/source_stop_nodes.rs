@@ -14,7 +14,7 @@ use bevy_animation_graph::core::{
     context::{new_context::NodeContext, spec_context::SpecContext},
     edge_data::{DataSpec, bone_mask::BoneMaskType},
     errors::GraphError,
-    pose::{BoneId, Pose, RootMotionDelta},
+    pose::{BoneId, BonePose, Pose, RootMotionDelta},
     skeleton::Skeleton,
 };
 use serde::{Deserialize, Serialize};
@@ -205,7 +205,7 @@ impl NodeLike for SourceEnumPoseBlendNode {
     }
 }
 
-#[derive(Reflect, Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Reflect, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[reflect(Default, Serialize)]
 pub struct SourceBranchFilter {
     pub bone: String,
@@ -214,18 +214,110 @@ pub struct SourceBranchFilter {
 
 #[derive(Debug)]
 struct SourceLayeredBoneData {
-    skeleton: bevy::asset::AssetId<bevy_animation_graph::core::skeleton::Skeleton>,
+    skeleton: bevy::asset::AssetId<Skeleton>,
     skeleton_tick: u32,
-    omitted_bones: Option<std::sync::Arc<bevy::platform::collections::HashSet<BoneId>>>,
+    omitted_bones: Option<Arc<bevy::platform::collections::HashSet<BoneId>>>,
     filters: Vec<Vec<(String, i32)>>,
-    mask: bevy_animation_graph::core::edge_data::bone_mask::BoneMask,
-    sources: bevy::platform::collections::HashMap<bevy_animation_graph::core::pose::BoneId, usize>,
-    reference: Pose,
-    hierarchy: Vec<(bevy_animation_graph::core::pose::BoneId, Option<usize>)>,
+    mask: LayerMask,
+    rig: LayeredReference,
 }
 
-impl SourceLayeredBoneData {
-    fn blend_input(&self, bone: BoneId, weights: &[f32]) -> (usize, f32) {
+#[derive(Debug)]
+pub(super) struct LayeredReference {
+    pose: Pose,
+    hierarchy: Vec<(BoneId, Option<usize>)>,
+}
+
+impl LayeredReference {
+    pub(super) fn new(handle: &Handle<Skeleton>, skeleton: &Skeleton) -> Self {
+        let mut pose = Pose {
+            skeleton: handle.clone(),
+            ..default()
+        };
+        super::mesh_space_additive::materialize_missing_reference_bones(&mut pose, skeleton);
+        Self {
+            pose,
+            hierarchy: super::mesh_space_layered_blend::layered_bone_hierarchy(skeleton),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct LayerMask {
+    pub(super) mask: bevy_animation_graph::core::edge_data::bone_mask::BoneMask,
+    pub(super) sources: bevy::platform::collections::HashMap<BoneId, usize>,
+}
+
+impl LayerMask {
+    pub(super) fn new(skeleton: &Skeleton, filters: &[Vec<(&str, i32)>]) -> Self {
+        let mask = build_branch_filter_bone_mask_by_name(
+            skeleton,
+            &filters.iter().flatten().copied().collect::<Vec<_>>(),
+        );
+        let mut sources = bevy::platform::collections::HashMap::new();
+        for (index, group) in filters.iter().enumerate() {
+            let names = group.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            let branches = build_branch_bone_mask(skeleton, &names, 1.0);
+            sources.extend(branches.get_weights().keys().map(|&bone| (bone, index)));
+        }
+        Self { mask, sources }
+    }
+
+    pub(super) fn apply(
+        &self,
+        base: &mut Pose,
+        context: &mut AnimationContextState,
+        overlays: &[Option<Pose>],
+        precise_overlays: &[Option<Arc<crate::extensions::source_pose::SourcePose>>],
+        weights: &[f32],
+        skeleton: &Skeleton,
+        rig: &LayeredReference,
+        mesh_space: bool,
+        root_based: bool,
+    ) {
+        let root = skeleton.root();
+        let root_source = self.sources.get(&root).copied();
+        let root_weight = root_source
+            .map(|source| self.mask.bone_weight(&root) * weights[source])
+            .unwrap_or(0.0);
+        let root_motion = source_layered_root_motion(
+            base,
+            overlays,
+            weights,
+            root_source,
+            root_weight,
+            root_based,
+        );
+        let precise = context.source_pose_for(base).and_then(|source| {
+            if std::iter::once(&*base)
+                .chain(overlays.iter().flatten())
+                .any(|pose| pose.bones.iter().any(|bone| bone.weights.is_some()))
+            {
+                return None;
+            }
+            let layers = precise_overlays
+                .iter()
+                .map(Option::as_deref)
+                .collect::<Option<Vec<_>>>()?;
+            blend_layered_source_poses(
+                source,
+                &layers,
+                skeleton,
+                |bone| self.blend_input(bone, weights),
+                mesh_space,
+            )
+        });
+        context.source_pose = if let Some(source) = precise {
+            source.project_into(base);
+            Some(Arc::new(source))
+        } else {
+            blend_layered_fallback(base, self, rig, overlays, weights, skeleton, mesh_space);
+            None
+        };
+        base.root_motion = root_motion;
+    }
+
+    pub(super) fn blend_input(&self, bone: BoneId, weights: &[f32]) -> (usize, f32) {
         let source = self.sources.get(&bone).copied().unwrap_or(0);
         let weight = (self.mask.bone_weight(&bone) * weights[source]).clamp(0.0, 1.0);
         if weight <= 1e-5 {
@@ -238,15 +330,25 @@ impl SourceLayeredBoneData {
     }
 }
 
+pub(super) fn blend_local_bone(base: &BonePose, target: &BonePose, weight: f32) -> BonePose {
+    if weight >= 1.0 - 1e-5 {
+        return target.clone();
+    }
+    let mut blended = base.scalar_mult(1.0 - weight).linear_add(&target.scalar_mult(weight));
+    blended.rotation = blended.rotation.map(super::mesh_space_additive::normalize_pose_rotation);
+    blended
+}
+
 fn blend_layered_fallback(
     base: &mut Pose,
-    data: &SourceLayeredBoneData,
+    data: &LayerMask,
+    rig: &LayeredReference,
     overlays: &[Option<Pose>],
     weights: &[f32],
     skeleton: &Skeleton,
     mesh_space: bool,
 ) {
-    let mut target = data.reference.clone();
+    let mut target = rig.pose.clone();
     let mut reference_weights = vec![0.0; target.bones.len()];
     let default_weight = match data.mask.base() {
         BoneMaskType::Positive => 0.0,
@@ -278,7 +380,7 @@ fn blend_layered_fallback(
     };
     if mesh_space {
         apply_mesh_space_layered_blend_with_weights(
-            base, &target, 1.0, skeleton, &data.hierarchy, weight,
+            base, &target, 1.0, skeleton, &rig.hierarchy, weight,
         );
     } else {
         for (bone, index) in &base.paths {
@@ -287,17 +389,7 @@ fn blend_layered_fallback(
                 continue;
             }
             if let Some(target) = target.get_bone(*bone) {
-                base.bones[*index] = if weight >= 1.0 - 1e-5 {
-                    target.clone()
-                } else {
-                    let mut blended = base.bones[*index]
-                        .scalar_mult(1.0 - weight)
-                        .linear_add(&target.scalar_mult(weight));
-                    blended.rotation = blended
-                        .rotation
-                        .map(crate::extensions::mesh_space_additive::normalize_pose_rotation);
-                    blended
-                };
+                base.bones[*index] = blend_local_bone(&base.bones[*index], target, weight);
             }
         }
     }
@@ -409,7 +501,39 @@ impl SourceLayeredBoneBlendNode {
     }
 }
 
-fn source_layered_root_motion(
+pub(super) fn merge_layer_context(
+    context: &mut AnimationContextState,
+    overlay_context: &AnimationContextState,
+    weight: f32,
+) {
+    merge_sync_players(
+        &mut context.sync_players,
+        &overlay_context.sync_players,
+        weight,
+    );
+    merge_asset_samples(
+        &mut context.asset_samples,
+        &overlay_context.asset_samples,
+        weight,
+    );
+    merge_inertialization_request(
+        &mut context.inertialization_request,
+        overlay_context.inertialization_request.as_ref(),
+    );
+    merge_inertialization_request(
+        &mut context.skipped_cached_pose_request,
+        overlay_context.skipped_cached_pose_request.as_ref(),
+    );
+    context.curves.extend(
+        overlay_context
+            .curves
+            .iter()
+            .map(|(name, value)| (name.clone(), *value)),
+    );
+    context.curves_are_authoritative |= overlay_context.curves_are_authoritative;
+}
+
+pub(super) fn source_layered_root_motion(
     base: &Pose,
     overlays: &[Option<Pose>],
     weights: &[f32],
@@ -510,28 +634,7 @@ impl NodeLike for SourceLayeredBoneBlendNode {
                 );
             }
             if let Some(overlay_context) = overlay_context {
-                merge_sync_players(
-                    &mut context.sync_players,
-                    &overlay_context.sync_players,
-                    weight,
-                );
-                merge_asset_samples(
-                    &mut context.asset_samples,
-                    &overlay_context.asset_samples,
-                    weight,
-                );
-                merge_inertialization_request(
-                    &mut context.inertialization_request,
-                    overlay_context.inertialization_request.as_ref(),
-                );
-                merge_inertialization_request(
-                    &mut context.skipped_cached_pose_request,
-                    overlay_context.skipped_cached_pose_request.as_ref(),
-                );
-                context.curves.extend(
-                    overlay_context.curves.iter().map(|(name, value)| (name.clone(), *value)),
-                );
-                context.curves_are_authoritative |= overlay_context.curves_are_authoritative;
+                merge_layer_context(&mut context, &overlay_context, weight);
             }
         }
         if !preview && overlays.iter().any(Option::is_some) {
@@ -577,95 +680,30 @@ impl NodeLike for SourceLayeredBoneBlendNode {
                                 .ne(current.iter().copied())
                         })
                 }) {
-                    let mask = build_branch_filter_bone_mask_by_name(
-                        skeleton,
-                        &filters.iter().flatten().copied().collect::<Vec<_>>(),
-                    );
-                    let mut sources = bevy::platform::collections::HashMap::new();
-                    for (index, filters) in filters.iter().enumerate() {
-                        let branches = build_branch_bone_mask(
-                            skeleton,
-                            &filters.iter().map(|(bone, _)| *bone).collect::<Vec<_>>(),
-                            1.0,
-                        );
-                        for bone in branches.get_weights().keys() {
-                            sources.insert(*bone, index);
-                        }
-                    }
-                    let mut reference = Pose {
-                        skeleton: base.skeleton.clone(),
-                        ..default()
-                    };
-                    crate::extensions::mesh_space_additive::materialize_missing_reference_bones(
-                        &mut reference,
-                        skeleton,
-                    );
-                    bone_data = Some(std::sync::Arc::new(SourceLayeredBoneData {
+                    bone_data = Some(Arc::new(SourceLayeredBoneData {
                         skeleton: base.skeleton.id(),
                         skeleton_tick,
                         omitted_bones,
                         filters: filters
                             .iter()
-                            .map(|filters| {
-                                filters
-                                    .iter()
-                                    .map(|(bone, depth)| ((*bone).to_owned(), *depth))
-                                    .collect()
-                            })
+                            .map(|group| group.iter().map(|&(name, depth)| (name.to_owned(), depth)).collect())
                             .collect(),
-                        mask,
-                        sources,
-                        reference,
-                        hierarchy:
-                            crate::extensions::mesh_space_layered_blend::layered_bone_hierarchy(
-                                skeleton,
-                            ),
+                        mask: LayerMask::new(skeleton, &filters),
+                        rig: LayeredReference::new(&base.skeleton, skeleton),
                     }));
                 }
                 let data = bone_data.as_ref().unwrap();
-                let root = skeleton.root();
-                let root_source = data.sources.get(&root).copied();
-                let root_weight = root_source
-                    .map(|source| data.mask.bone_weight(&root) * weights[source])
-                    .unwrap_or(0.0);
-                let root_motion = source_layered_root_motion(
-                    &base,
+                data.mask.apply(
+                    &mut base,
+                    &mut context,
                     &overlays,
+                    &precise_overlays,
                     &weights,
-                    root_source,
-                    root_weight,
+                    skeleton,
+                    &data.rig,
+                    self.mesh_space_rotation_blend,
                     self.blend_root_motion_based_on_root_bone,
                 );
-                let precise = context.source_pose_for(&base).and_then(|source| {
-                    if std::iter::once(&base)
-                        .chain(overlays.iter().flatten())
-                        .any(|pose| pose.bones.iter().any(|bone| bone.weights.is_some()))
-                    {
-                        return None;
-                    }
-                    let layers = precise_overlays
-                        .iter()
-                        .map(Option::as_deref)
-                        .collect::<Option<Vec<_>>>()?;
-                    blend_layered_source_poses(
-                        source,
-                        &layers,
-                        skeleton,
-                        |bone| data.blend_input(bone, &weights),
-                        self.mesh_space_rotation_blend,
-                    )
-                });
-                context.source_pose = if let Some(source) = precise {
-                    source.project_into(&mut base);
-                    Some(Arc::new(source))
-                } else {
-                    blend_layered_fallback(
-                        &mut base, data, &overlays, &weights, skeleton,
-                        self.mesh_space_rotation_blend,
-                    );
-                    None
-                };
-                base.root_motion = root_motion;
             } else {
                 bone_data = None;
             }
@@ -890,7 +928,8 @@ mod tests {
         );
         assert_eq!(
             second_instance
-                .reference
+                .rig
+                .pose
                 .get_bone(child.id())
                 .unwrap()
                 .translation
