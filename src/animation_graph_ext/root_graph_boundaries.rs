@@ -4,7 +4,7 @@ use bevy::{asset::AssetId, math::DVec3};
 use bevy::prelude::*;
 use bevy_animation_graph::core::{
     animation_node::{NodeLike, ReflectNodeLike},
-    context::{new_context::NodeContext, spec_context::SpecContext},
+    context::{new_context::NodeContext, node_caches::CachedOutput, spec_context::SpecContext},
     edge_data::{DataSpec, DataValue},
     errors::GraphError,
     id::BoneId,
@@ -723,8 +723,9 @@ impl NodeLike for ControlRigBoundaryNode {
             node_state.traces.clear();
         }
         ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(OUT_POSE, pose.clone());
-        ctx.set_data_fwd(LEGACY_OUT_POSE, pose);
+        let output = CachedOutput::from(DataValue::from(pose));
+        ctx.set_cached_data_fwd(OUT_POSE, output.clone());
+        ctx.set_cached_data_fwd(LEGACY_OUT_POSE, output);
         Ok(())
     }
 

@@ -102,7 +102,7 @@ impl NodeLike for SourcePosePassthroughNode {
                     &self.input,
                     &self.linked_pose_cache_order,
                 )?;
-                preview_ctx.data_back(self.input.clone())?;
+                preview_ctx.ensure_input_data(self.input.clone())?;
                 let mut current = pose_input_context(&preview_ctx, &self.input)
                     .map(|context| context.sync_players.clone())
                     .unwrap_or_default();
@@ -216,9 +216,9 @@ impl NodeLike for SourcePosePassthroughNode {
                 &self.linked_pose_cache_order,
             )?;
         }
-        let pose = source_ctx.data_back(self.input.clone())?.into_pose()?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(self.output.clone(), pose);
+        let pose = source_ctx.cached_data_back(self.input.clone())?;
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd(self.output.clone(), pose);
         if let Some(mut context) = pose_input_context_state(&source_ctx, &self.input) {
             if self.synchronize_groups {
                 order_source_sync_players(&source_ctx, &mut context.sync_players);

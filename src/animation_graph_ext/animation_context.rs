@@ -613,7 +613,7 @@ pub fn resolve_context_curves(
 ) -> Result<HashMap<String, f32>, GraphError> {
     let mut curves = HashMap::default();
     for input in context_inputs {
-        ctx.data_back(input.pose_input.clone())?;
+        ctx.ensure_input_data(input.pose_input.clone())?;
         let source_node = source_node_for_pose_input(ctx, &input.pose_input)?;
         let source = node_context_state(
             ctx.graph_context.node_states(),

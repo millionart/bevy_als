@@ -5,6 +5,7 @@ use bevy_animation_graph::core::{
     context::{
         graph_context_arena::GraphContextId,
         new_context::{GraphContext, NodeContext},
+        node_caches::CachedOutput,
         node_states::StateKey,
         spec_context::SpecContext,
     },
@@ -589,21 +590,27 @@ fn read_cached_pose<'a>(
     ctx: &'a NodeContext,
     cache_id: NodeId,
     cache_node: &str,
-) -> Result<&'a Pose, GraphError> {
+) -> Result<&'a CachedOutput, GraphError> {
     ctx.graph_context
         .node_caches()
-        .get_output_data_ref(
+        .get_cached_output(
             cache_id,
             ctx.graph_context.state_key,
             CACHED_POSE_VALUE,
         )
-        .ok_or_else(|| cache_error(ctx, format!("cached pose is missing: {cache_node}")))?
-        .as_pose()
+        .ok_or_else(|| cache_error(ctx, format!("cached pose is missing: {cache_node}")))
+}
+
+fn cached_pose_output<'a>(
+    ctx: &'a mut NodeContext,
+    cache_node: &str,
+) -> Result<&'a CachedOutput, GraphError> {
+    let cache = update_cached_pose(ctx, cache_node)?;
+    read_cached_pose(ctx, cache.id, cache_node)
 }
 
 pub fn resolve_cached_pose(ctx: &mut NodeContext, cache_node: &str) -> Result<Pose, GraphError> {
-    let cache = update_cached_pose(ctx, cache_node)?;
-    read_cached_pose(ctx, cache.id, cache_node).cloned()
+    cached_pose_output(ctx, cache_node)?.as_pose().cloned()
 }
 
 pub(crate) fn prewarm_cached_pose(ctx: &mut NodeContext, cache_node: &str) -> Result<(), GraphError> {
@@ -617,7 +624,7 @@ pub(crate) fn prewarm_cached_pose(ctx: &mut NodeContext, cache_node: &str) -> Re
     {
         return Ok(());
     }
-    read_cached_pose(ctx, cache.id, cache_node).map(|_| ())
+    read_cached_pose(ctx, cache.id, cache_node)?.as_pose().map(|_| ())
 }
 
 pub(crate) fn prewarm_scoped_cached_pose(
@@ -655,31 +662,37 @@ pub fn resolve_scoped_cached_pose(
     cache_node: &str,
     cache_key: &str,
 ) -> Result<Pose, GraphError> {
+    scoped_cached_pose_output(ctx, cache_node, cache_key)?.as_pose().cloned()
+}
+
+fn scoped_cached_pose_output<'a>(
+    ctx: &'a mut NodeContext,
+    cache_node: &str,
+    cache_key: &str,
+) -> Result<&'a CachedOutput, GraphError> {
     let requested_key = requested_cache_key(cache_node, cache_key);
     let local_cache = ctx.graph_context.graph.nodes.values().find(|node| {
         node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>()
             .is_some_and(|value| saved_cache_key(value, &node.name) == requested_key)
     });
     if let Some(local_cache) = local_cache {
-        return resolve_cached_pose(ctx, &local_cache.name);
+        return cached_pose_output(ctx, &local_cache.name);
     }
-    let (context_id, graph, cache_id) =
+    let (context_id, _, cache_id) =
         scoped_cache_context(ctx, requested_key).ok_or_else(|| {
             cache_error(
                 ctx,
                 format!("scoped cached pose node is missing: {cache_node}"),
             )
         })?;
-    let scoped_context = GraphContext {
-        context_id,
-        graph,
-        ..ctx.graph_context.clone()
-    }
-    .with_state_key(StateKey::Default);
-    if !scoped_context
-        .node_caches()
-        .is_updated(cache_id, StateKey::Default)
-    {
+    let caches = &ctx
+        .graph_context
+        .context_arena
+        .get_ref()
+        .get_context(context_id)
+        .expect("scoped cached pose graph context")
+        .node_caches;
+    if !caches.is_updated(cache_id, StateKey::Default) {
         return Err(cache_error(
             ctx,
             format!(
@@ -687,12 +700,9 @@ pub fn resolve_scoped_cached_pose(
             ),
         ));
     }
-    scoped_context
-        .node_caches()
-        .get_output_data_ref(cache_id, StateKey::Default, CACHED_POSE_VALUE)
-        .ok_or_else(|| cache_error(ctx, format!("scoped cached pose is missing: {cache_node}")))?
-        .as_pose()
-        .cloned()
+    caches
+        .get_cached_output(cache_id, StateKey::Default, CACHED_POSE_VALUE)
+        .ok_or_else(|| cache_error(ctx, format!("scoped cached pose is missing: {cache_node}")))
 }
 
 #[derive(Reflect, Clone, Debug, Default)]
@@ -706,9 +716,9 @@ pub struct SourceCachedPoseSaveNode {
 
 impl NodeLike for SourceCachedPoseSaveNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = ctx.data_back("Pose")?.into_pose()?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(CACHED_POSE_VALUE, pose);
+        let pose = ctx.cached_data_back("Pose")?;
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd(CACHED_POSE_VALUE, pose);
         if let Some(mut context) = pose_input_context_state(&ctx, "Pose") {
             if let Some(order) = self.submission_order {
                 let owner = ctx.graph_context.context_id;
@@ -757,9 +767,9 @@ pub struct SourceScopedCachedPoseUseNode {
 
 impl NodeLike for SourceScopedCachedPoseUseNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = resolve_scoped_cached_pose(&mut ctx, &self.cache_node, &self.cache_key)?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd("Pose", pose);
+        let pose = scoped_cached_pose_output(&mut ctx, &self.cache_node, &self.cache_key)?.clone();
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd("Pose", pose);
         let mut context = scoped_cached_context_state(&mut ctx, &self.cache_node, &self.cache_key)
             .unwrap_or_default();
         merge_context_defaults(&mut context, &self.context_defaults);
@@ -779,9 +789,9 @@ impl NodeLike for SourceScopedCachedPoseUseNode {
 
 impl NodeLike for SourceCachedPoseUseNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = resolve_cached_pose(&mut ctx, &self.cache_node)?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd("Pose", pose);
+        let pose = cached_pose_output(&mut ctx, &self.cache_node)?.clone();
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd("Pose", pose);
         if let Some(context) = cached_context_state(&mut ctx, &self.cache_node) {
             ctx.replace_state(context)?;
         }
