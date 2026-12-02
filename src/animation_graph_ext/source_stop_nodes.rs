@@ -3,16 +3,19 @@ use crate::extensions::animation_context::{
     pose_input_context_state,
 };
 use crate::extensions::gameplay_tag_blend::{GameplayTagBlendMode, advance_gameplay_tag_weights};
-use crate::extensions::mesh_space_layered_blend::blend_layered_source_poses;
+use crate::extensions::mesh_space_layered_blend::{
+    apply_mesh_space_layered_blend_with_weights, blend_layered_source_poses,
+};
 use crate::extensions::source_pose_nodes::{blend_list_pose_and_context, read_blend_list_child};
 use bevy::prelude::*;
 use bevy_animation_graph::core::{
     animation_graph::TimeUpdate,
     animation_node::{NodeLike, ReflectNodeLike},
     context::{new_context::NodeContext, spec_context::SpecContext},
-    edge_data::DataSpec,
+    edge_data::{DataSpec, bone_mask::BoneMaskType},
     errors::GraphError,
     pose::{BoneId, Pose, RootMotionDelta},
+    skeleton::Skeleton,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -230,6 +233,71 @@ impl SourceLayeredBoneData {
             (source, 1.0)
         } else {
             (source, weight)
+        }
+    }
+}
+
+fn blend_layered_fallback(
+    base: &mut Pose,
+    data: &SourceLayeredBoneData,
+    overlays: &[Option<Pose>],
+    weights: &[f32],
+    skeleton: &Skeleton,
+    mesh_space: bool,
+) {
+    let mut target = data.reference.clone();
+    let mut reference_weights = vec![0.0; target.bones.len()];
+    let default_weight = match data.mask.base() {
+        BoneMaskType::Positive => 0.0,
+        BoneMaskType::Negative => 1.0,
+    };
+    for (bone, index) in &target.paths {
+        let reference = target.bones[*index].clone();
+        if let Some(base_index) = base.paths.get(bone).copied() {
+            base.bones[base_index] = reference.overlay(&base.bones[base_index]);
+        } else {
+            base.add_bone(reference.clone(), *bone);
+        }
+        let (source, weight) = data.blend_input(*bone, weights);
+        reference_weights[*index] = if data.mask.contains_bone(*bone) {
+            weight
+        } else {
+            default_weight
+        };
+        if let Some(overlay) = overlays[source].as_ref().and_then(|pose| pose.get_bone(*bone)) {
+            target.bones[*index] = reference.overlay(overlay);
+        }
+    }
+    let weight = |bone: &BoneId| {
+        if let Some(index) = target.paths.get(bone) {
+            reference_weights[*index]
+        } else {
+            data.mask.bone_weight(bone)
+        }
+    };
+    if mesh_space {
+        apply_mesh_space_layered_blend_with_weights(
+            base, &target, 1.0, skeleton, &data.hierarchy, weight,
+        );
+    } else {
+        for (bone, index) in &base.paths {
+            let weight = weight(bone);
+            if weight <= 1e-5 {
+                continue;
+            }
+            if let Some(target) = target.get_bone(*bone) {
+                base.bones[*index] = if weight >= 1.0 - 1e-5 {
+                    target.clone()
+                } else {
+                    let mut blended = base.bones[*index]
+                        .scalar_mult(1.0 - weight)
+                        .linear_add(&target.scalar_mult(weight));
+                    blended.rotation = blended
+                        .rotation
+                        .map(crate::extensions::mesh_space_additive::normalize_pose_rotation);
+                    blended
+                };
+            }
         }
     }
 }
@@ -573,45 +641,10 @@ impl NodeLike for SourceLayeredBoneBlendNode {
                     source.project_into(&mut base);
                     Some(Arc::new(source))
                 } else {
-                    let mut mask = data.mask.clone();
-                    let mut target = data.reference.clone();
-                    for (bone, index) in &target.paths {
-                        let reference = target.bones[*index].clone();
-                        if let Some(base_index) = base.paths.get(bone).copied() {
-                            base.bones[base_index] = reference.overlay(&base.bones[base_index]);
-                        } else {
-                            base.add_bone(reference.clone(), *bone);
-                        }
-                        let (source, weight) = data.blend_input(*bone, &weights);
-                        mask.update_bone_weight(*bone, weight);
-                        if let Some(overlay) = overlays[source]
-                            .as_ref()
-                            .and_then(|pose| pose.get_bone(*bone))
-                        {
-                            target.bones[*index] = reference.overlay(overlay);
-                        }
-                    }
-                    if self.mesh_space_rotation_blend {
-                        crate::extensions::mesh_space_layered_blend::apply_mesh_space_layered_blend_with_hierarchy(&mut base, &target, 1.0, &mask, skeleton, &data.hierarchy);
-                    } else {
-                        for (bone, index) in &base.paths {
-                            let weight = mask.bone_weight(bone);
-                            if weight <= 1e-5 {
-                                continue;
-                            }
-                            if let Some(target) = target.get_bone(*bone) {
-                                base.bones[*index] = if weight >= 1.0 - 1e-5 {
-                                    target.clone()
-                                } else {
-                                    let mut blended = base.bones[*index]
-                                        .scalar_mult(1.0 - weight)
-                                        .linear_add(&target.scalar_mult(weight));
-                                    blended.rotation = blended.rotation.map(crate::extensions::mesh_space_additive::normalize_pose_rotation);
-                                    blended
-                                };
-                            }
-                        }
-                    }
+                    blend_layered_fallback(
+                        &mut base, data, &overlays, &weights, skeleton,
+                        self.mesh_space_rotation_blend,
+                    );
                     None
                 };
                 base.root_motion = root_motion;
