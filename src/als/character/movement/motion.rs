@@ -7530,9 +7530,15 @@ fn apply_capsule_center(
     next_transform.translation = parent_world.map_or(center, |parent| {
         parent.affine().inverse().transform_point3(center)
     });
-    commands
-        .entity(entity)
-        .insert((Position(center), next_transform));
+    let center_shift = next_transform.translation - transform.translation;
+    let mut actor = commands.entity(entity);
+    actor.insert((Position(center), next_transform));
+    // A resized capsule changes the origin for both interpolation samples in this step.
+    actor.entry::<bevy_transform_interpolation::TranslationEasingState>()
+        .and_modify(move |mut easing| {
+            easing.start = easing.start.map(|start| start + center_shift);
+            easing.end = easing.end.map(|end| end + center_shift);
+        });
 }
 
 fn capsule_target_for_locomotion(

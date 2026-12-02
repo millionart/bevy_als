@@ -69,6 +69,7 @@ impl Plugin for StanceLayerPlugin {
         app.add_systems(Update, stance_blend_driver).add_systems(
             physics,
             crate::character_assembly::sync_avatar_stance_offset
+                .after(crate::als::motion::capsule_reshape_system)
                 .before(bevy_animation_graph::core::plugin::AnimationGraphSet::PrePhysics)
                 .before(bevy::transform::TransformSystems::Propagate),
         );

@@ -11,7 +11,7 @@ use bevy_animation_graph::core::{
     context::{
         graph_context::{GraphState, QueryOutputTime},
         graph_context_arena::{GraphContextArena, GraphContextId, SubContextId},
-        node_caches::{NodeCache, NodeCaches},
+        node_caches::{NodeCaches, StoredNodeCache},
         node_state_box::NodeStateBox,
         node_states::{NodeState, NodeStates, StateKey},
     },
@@ -20,7 +20,8 @@ use bevy_animation_graph::core::{
 use super::source_instance::{SourceInstanceProperties, source_notify_instance_node};
 
 type States = HashMap<NodeId, NodeState>;
-type Caches = HashMap<NodeId, Arc<NodeCache>>;
+type SharedCache = Arc<StoredNodeCache>;
+type Caches = HashMap<NodeId, SharedCache>;
 type StateBoxes = HashMap<StateKey, Arc<NodeStateBox>>;
 type Times = HashMap<StateKey, f32>;
 pub(crate) type NotifyAliases = Vec<(u64, u64)>;
@@ -67,7 +68,7 @@ impl Layout {
 struct Writes {
     id: GraphContextId,
     states: Vec<(NodeId, NodeState)>,
-    caches: Vec<(NodeId, Arc<NodeCache>)>,
+    caches: Vec<(NodeId, SharedCache)>,
     time: Option<QueryOutputTime>,
 }
 

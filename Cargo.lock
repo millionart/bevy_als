@@ -586,6 +586,7 @@ dependencies = [
  "bevy_control_rig",
  "bevy_gameplay_tag",
  "bevy_gltf",
+ "bevy_transform_interpolation",
  "cc",
  "parry3d-f64",
  "ron 0.10.1",
@@ -640,7 +641,7 @@ dependencies = [
 [[package]]
 name = "bevy_animation_graph"
 version = "0.11.0"
-source = "git+https://github.com/millionart/bevy_animation_graph?rev=b6d26bc1815d6d8f935de78891ef69c073ae413c#b6d26bc1815d6d8f935de78891ef69c073ae413c"
+source = "git+https://github.com/millionart/bevy_animation_graph?rev=8f181283d13f713929ad73bd95274975d8a537c1#8f181283d13f713929ad73bd95274975d8a537c1"
 dependencies = [
  "avian3d",
  "bevy",
@@ -658,7 +659,7 @@ dependencies = [
 [[package]]
 name = "bevy_animation_graph_builtin_nodes"
 version = "0.11.0"
-source = "git+https://github.com/millionart/bevy_animation_graph?rev=b6d26bc1815d6d8f935de78891ef69c073ae413c#b6d26bc1815d6d8f935de78891ef69c073ae413c"
+source = "git+https://github.com/millionart/bevy_animation_graph?rev=8f181283d13f713929ad73bd95274975d8a537c1#8f181283d13f713929ad73bd95274975d8a537c1"
 dependencies = [
  "avian3d",
  "bevy",
@@ -675,7 +676,7 @@ dependencies = [
 [[package]]
 name = "bevy_animation_graph_core"
 version = "0.11.0"
-source = "git+https://github.com/millionart/bevy_animation_graph?rev=b6d26bc1815d6d8f935de78891ef69c073ae413c#b6d26bc1815d6d8f935de78891ef69c073ae413c"
+source = "git+https://github.com/millionart/bevy_animation_graph?rev=8f181283d13f713929ad73bd95274975d8a537c1#8f181283d13f713929ad73bd95274975d8a537c1"
 dependencies = [
  "avian3d",
  "bevy",
@@ -691,7 +692,7 @@ dependencies = [
 [[package]]
 name = "bevy_animation_graph_proc_macros"
 version = "0.11.0"
-source = "git+https://github.com/millionart/bevy_animation_graph?rev=b6d26bc1815d6d8f935de78891ef69c073ae413c#b6d26bc1815d6d8f935de78891ef69c073ae413c"
+source = "git+https://github.com/millionart/bevy_animation_graph?rev=8f181283d13f713929ad73bd95274975d8a537c1#8f181283d13f713929ad73bd95274975d8a537c1"
 dependencies = [
  "quote",
  "syn 2.0.119",
