@@ -586,6 +586,7 @@ dependencies = [
  "bevy_control_rig",
  "bevy_gameplay_tag",
  "bevy_gltf",
+ "bevy_transform_interpolation",
  "cc",
  "parry3d-f64",
  "ron 0.10.1",

@@ -42,6 +42,86 @@ fn update_for(app: &mut App, milliseconds: u64) {
 }
 
 #[test]
+fn capsule_resizing_keeps_the_displayed_mesh_at_its_support_height() {
+    use bevy_als::{
+        als::state::Stance,
+        character_assembly::{AlsCharacterAvatar, avatar_transform},
+    };
+
+    let mut app = headless_app();
+    app.add_plugins(bevy_als::AlsPlugin)
+        .insert_resource(Time::<Fixed>::from_duration(Duration::from_millis(20)));
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::cuboid(20.0, 0.2, 20.0),
+        Transform::from_xyz(0.0, -0.1, 0.0),
+    ));
+    let settings = AlsMovementParams::default();
+    let params = app
+        .world_mut()
+        .resource_mut::<Assets<AlsMovementParams>>()
+        .add(settings.clone());
+    let mut bundle = AlsCharacterBundle::new(
+        params,
+        &mut app
+            .world_mut()
+            .resource_mut::<Assets<AlsControlSchemeConfig>>(),
+        initial_als_control_scheme_config(&settings),
+    );
+    bundle.transform = Transform::from_xyz(0.0, 1.05, 0.0);
+    let actor = app.world_mut().spawn(bundle).id();
+    let avatar = app
+        .world_mut()
+        .spawn((
+            AlsCharacterAvatar { character: actor },
+            avatar_transform(),
+            ChildOf(actor),
+        ))
+        .id();
+    app.finish();
+    app.cleanup();
+    for _ in 0..30 {
+        update_for(&mut app, 20);
+    }
+
+    let mesh_y = app
+        .world()
+        .get::<GlobalTransform>(avatar)
+        .unwrap()
+        .translation()
+        .y;
+    let standing_offset = avatar_transform().translation.y;
+    let height_change =
+        settings.crouch.standing_capsule_half_height - settings.crouch.crouched_capsule_half_height;
+    for (stance, local_offset) in [
+        (Stance::Crouching, standing_offset + height_change),
+        (Stance::Standing, standing_offset),
+    ] {
+        app.world_mut()
+            .get_mut::<AlsStateRequest>(actor)
+            .unwrap()
+            .stance = Some(stance);
+        for delta_ms in [27, 6, 7] {
+            update_for(&mut app, delta_ms);
+            let world = app.world();
+            assert_eq!(world.get::<Stance>(actor), Some(&stance));
+            let current = world
+                .get::<GlobalTransform>(avatar)
+                .unwrap()
+                .translation()
+                .y;
+            assert!(
+                (current - mesh_y).abs() < 0.002,
+                "{stance:?}, delta={delta_ms} ms, mesh y={current}, settled y={mesh_y}"
+            );
+            assert!(
+                (world.get::<Transform>(avatar).unwrap().translation.y - local_offset).abs() < 1e-5
+            );
+        }
+    }
+}
+
+#[test]
 fn faster_character_catches_up_without_launching_the_leader() {
     let mut app = headless_app();
     let step = Duration::from_secs_f32(1.0 / 60.0);
