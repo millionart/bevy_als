@@ -25,6 +25,11 @@ struct TransformPassInputs {
 
 pub(crate) struct LateTransformPropagationPlugin;
 
+/// Records inputs for Bevy's regular display transform pass.
+/// Order the host's regular pose writes before this set.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub struct AlsTransformCaptureSet;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
 struct AvianTransformPropagation;
 
@@ -35,7 +40,9 @@ impl Plugin for LateTransformPropagationPlugin {
         if !app.is_plugin_added::<TransformPlugin>() {
             return;
         }
-        let capture = capture_transform_inputs.before(TransformSystems::Propagate);
+        let capture = capture_transform_inputs
+            .in_set(AlsTransformCaptureSet)
+            .before(TransformSystems::Propagate);
         let capture = if app.is_plugin_added::<AnimationGraphCorePlugin>() {
             capture.after(AnimationGraphSet::Final)
         } else {
@@ -165,6 +172,48 @@ fn late_transform_inputs_changed<const AFTER_READBACK: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_can_follow_host_writes_before_regular_propagation() {
+        #[derive(Resource)]
+        struct Pose(Entity, Option<Tick>);
+
+        fn host_pose(
+            tick: SystemChangeTick,
+            mut pose: ResMut<Pose>,
+            mut local: Query<&mut Transform>,
+        ) {
+            local.get_mut(pose.0).unwrap().translation.x = 7.0;
+            pose.1 = Some(tick.this_run());
+        }
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            LateTransformPropagationPlugin,
+        ))
+        .add_systems(PostUpdate, host_pose.before(TransformSystems::Propagate))
+        .configure_sets(PostUpdate, AlsTransformCaptureSet.after(host_pose));
+        let root = app.world_mut().spawn(Transform::IDENTITY).id();
+        let child = app
+            .world_mut()
+            .spawn((ChildOf(root), Transform::from_xyz(2., 0., 0.)))
+            .id();
+        app.insert_resource(Pose(root, None));
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        let world = app.world();
+        let capture = world.resource::<TransformPassInputs>().tick.unwrap();
+        let source = world.resource::<Pose>().1.unwrap();
+        assert!(capture.is_newer_than(source, world.read_change_tick()));
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            9. * Vec3::X
+        );
+    }
 
     #[derive(Clone, Copy)]
     enum LateWrite {

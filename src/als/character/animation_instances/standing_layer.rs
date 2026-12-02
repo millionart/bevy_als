@@ -1961,7 +1961,7 @@ fn write_standing_inputs(player: &mut AnimationGraphPlayer, inputs: StandingGrap
             inputs.unweighted_gait_running_amount,
         ),
     ] {
-        player.set_global_input_data(key, value);
+        player.set_global_input_data_ref(key, value);
     }
     for (key, value) in [
         ("grounded_state.hips_direction", inputs.hips_direction),
@@ -1991,7 +1991,7 @@ fn write_standing_inputs(player: &mut AnimationGraphPlayer, inputs: StandingGrap
         ("lean_state.forward_amount", inputs.lean_forward_amount),
         ("rotate_in_place_state.play_rate", inputs.rotation_play_rate),
     ] {
-        player.set_global_input_data(key, value);
+        player.set_global_input_data_ref(key, value);
     }
     for (key, value) in [
         (
@@ -2004,10 +2004,10 @@ fn write_standing_inputs(player: &mut AnimationGraphPlayer, inputs: StandingGrap
         ),
         ("standing_state.b_pivot_active", inputs.pivot_active),
     ] {
-        player.set_global_input_data(key, value);
+        player.set_global_input_data_ref(key, value);
     }
-    player.set_global_input_data("als_standing_rotate_left_loop", inputs.rotate_left_loop);
-    player.set_global_input_data("als_standing_rotate_right_loop", inputs.rotate_right_loop);
+    player.set_global_input_data_ref("als_standing_rotate_left_loop", inputs.rotate_left_loop);
+    player.set_global_input_data_ref("als_standing_rotate_right_loop", inputs.rotate_right_loop);
 }
 
 fn generated_movement_state_index(label: &str) -> Option<u8> {
@@ -2339,8 +2339,8 @@ fn standing_layer_writer(
         if let Some(request) = pivot_request {
             runtime.pivot_pending = request.0;
         }
-        player.set_global_input_data("standing_source.pivot_requested", pivot_request.is_some());
-        player.set_global_input_data(
+        player.set_global_input_data_ref("standing_source.pivot_requested", pivot_request.is_some());
+        player.set_global_input_data_ref(
             "standing_source.pivot_activated",
             pivot_request.is_some_and(|request| request.0),
         );

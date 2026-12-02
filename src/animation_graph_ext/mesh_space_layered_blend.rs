@@ -175,6 +175,52 @@ pub(crate) fn apply_mesh_space_layered_blend_with_hierarchy(
     skeleton: &Skeleton,
     hierarchy: &[(BoneId, Option<usize>)],
 ) {
+    apply_mesh_space_layered_blend_inner(
+        base,
+        overlay,
+        alpha,
+        skeleton,
+        hierarchy,
+        |base, overlay, alpha| {
+            LinearInterpolator {
+                bone_mask: bone_mask.clone(),
+            }
+            .interpolate_pose(base, overlay, alpha);
+        },
+        |bone| bone_mask.bone_weight(bone),
+    );
+}
+
+pub(crate) fn apply_mesh_space_layered_blend_with_weights(
+    base: &mut Pose,
+    overlay: &Pose,
+    alpha: f32,
+    skeleton: &Skeleton,
+    hierarchy: &[(BoneId, Option<usize>)],
+    bone_weight: impl Fn(&BoneId) -> f32,
+) {
+    apply_mesh_space_layered_blend_inner(
+        base,
+        overlay,
+        alpha,
+        skeleton,
+        hierarchy,
+        |base, overlay, alpha| {
+            LinearInterpolator::interpolate_pose_with_weights(base, overlay, alpha, &bone_weight);
+        },
+        &bone_weight,
+    );
+}
+
+fn apply_mesh_space_layered_blend_inner(
+    base: &mut Pose,
+    overlay: &Pose,
+    alpha: f32,
+    skeleton: &Skeleton,
+    hierarchy: &[(BoneId, Option<usize>)],
+    interpolate: impl FnOnce(&mut Pose, &Pose, f32),
+    bone_weight: impl Fn(&BoneId) -> f32,
+) {
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha <= WEIGHT_THRESHOLD {
         return;
@@ -182,15 +228,12 @@ pub(crate) fn apply_mesh_space_layered_blend_with_hierarchy(
 
     let source_mesh = mesh_rotations(base, skeleton, hierarchy);
     let overlay_mesh = mesh_rotations(overlay, skeleton, hierarchy);
-    LinearInterpolator {
-        bone_mask: bone_mask.clone(),
-    }
-    .interpolate_pose(base, overlay, alpha);
+    interpolate(base, overlay, alpha);
 
     let mut output_mesh = Vec::with_capacity(hierarchy.len());
 
     for (index, &(bone, parent)) in hierarchy.iter().enumerate() {
-        let mask_weight = bone_mask.bone_weight(&bone).clamp(0.0, 1.0);
+        let mask_weight = bone_weight(&bone).clamp(0.0, 1.0);
         let weight = (alpha * mask_weight).clamp(0.0, 1.0);
         let rotation = if weight <= WEIGHT_THRESHOLD {
             source_mesh[index]

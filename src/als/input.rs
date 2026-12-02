@@ -44,9 +44,18 @@ impl AlsInputCommand {
 pub struct AlsStepInput {
     pending: VecDeque<AlsInputCommand>,
     pressed: AlsInputCommand,
+    host_jump: bool,
 }
 
 impl AlsStepInput {
+    /// Supplies a host-authorized jump edge for the next physics step.
+    ///
+    /// Call this from the host fixed update before advancing ALS physics. Hosts
+    /// that own jump buffering should leave the per-frame `jump_pressed` clear.
+    pub fn request_host_jump(&mut self) {
+        self.host_jump = true;
+    }
+
     pub(crate) fn command(
         command: &AlsInputCommand,
         override_command: Option<&AlsInputOverride>,
@@ -103,7 +112,9 @@ pub(crate) fn begin_input_step(
     let step_due = physics_step_due(&time, &physics);
     for mut step in &mut characters {
         step.pressed = if step_due {
-            step.pending.pop_front().unwrap_or_default()
+            let mut pressed = step.pending.pop_front().unwrap_or_default();
+            pressed.jump_pressed |= std::mem::take(&mut step.host_jump);
+            pressed
         } else {
             AlsInputCommand::default()
         };

@@ -5,6 +5,7 @@ use bevy_animation_graph::core::{
     context::{
         graph_context::QueryOutputTime,
         new_context::{GraphContext, NodeContext},
+        node_caches::CachedOutput,
         spec_context::{NodeInput, NodeOutput, SpecContext},
     },
     edge_data::{DataSpec, DataValue},
@@ -274,7 +275,7 @@ impl LayeredGraphNode {
         graph: &AnimationGraph,
         ctx: &mut GraphContext<'_>,
         output: &NamedPoseOutput,
-    ) -> Result<bevy_animation_graph::core::pose::Pose, GraphError> {
+    ) -> Result<CachedOutput, GraphError> {
         let node = graph
             .nodes
             .values()
@@ -291,7 +292,7 @@ impl LayeredGraphNode {
         {
             let update = context_time_update(&ctx.create_node_context(node_id))?;
             ctx.context_mut().query_output_time = QueryOutputTime::from_key(key, update);
-            graph.get_data(TargetPin::OutputData("pose".to_owned()), ctx.clone())?;
+            graph.ensure_data(TargetPin::OutputData("pose".to_owned()), ctx.clone())?;
         }
         if !ctx.node_caches().is_update_started(node_id, key) {
             ctx.node_caches_mut().mark_update_started(node_id, key);
@@ -308,13 +309,13 @@ impl LayeredGraphNode {
             });
         }
         ctx.node_caches()
-            .get_output_data(node_id, key, output.output.clone())
+            .get_cached_output(node_id, key, &output.output)
+            .cloned()
             .ok_or_else(|| GraphError::UnknownErrorNode {
                 graph: ctx.context_id,
                 node: node_id,
                 error: format!("named pose output is missing: {}", output.output),
-            })?
-            .into_pose()
+            })
     }
 
     fn capture_global_curves(
@@ -432,8 +433,8 @@ impl NodeLike for LayeredGraphNode {
 
         if let Some(output) = &self.named_pose_output {
             let pose = self.named_pose(graph, &mut sub_ctx, output)?;
-            ctx.set_time(pose.timestamp);
-            ctx.set_data_fwd(output.outer_output.clone(), pose);
+            ctx.set_time(pose.as_pose()?.timestamp);
+            ctx.set_cached_data_fwd(output.outer_output.clone(), pose);
             return Ok(());
         }
 
@@ -447,7 +448,7 @@ impl NodeLike for LayeredGraphNode {
         let mut context_state = AnimationContextState::default();
         let mut pose_output = None;
         for (id, data_spec) in graph.io_spec.iter_output_data() {
-            let value = graph.get_data(TargetPin::OutputData(id.clone()), sub_ctx.clone())?;
+            let value = graph.get_cached_data(TargetPin::OutputData(id.clone()), sub_ctx.clone())?;
             let outer_output = self.outer_output(id);
             if self.capture_context {
                 capture_context_curve(&mut context_state, id, &value)?;
@@ -455,9 +456,9 @@ impl NodeLike for LayeredGraphNode {
             select_context_pose_output(&mut pose_output, id, data_spec);
             if self.expose_output(id, data_spec) {
                 if Self::exposes_source_pose_alias(&outer_output, data_spec) {
-                    ctx.set_data_fwd("pose", value.clone());
+                    ctx.set_cached_data_fwd("pose", value.clone());
                 }
-                ctx.set_data_fwd(outer_output, value);
+                ctx.set_cached_data_fwd(outer_output, value);
             }
         }
         if self.capture_context {

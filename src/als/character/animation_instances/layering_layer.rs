@@ -220,7 +220,7 @@ pub fn layering_state_inputs(state: AlsLayeringState) -> [(&'static str, f32); 2
 
 fn write_state(player: &mut AnimationGraphPlayer, state: AlsLayeringState) {
     for (key, value) in layering_state_inputs(state) {
-        player.set_global_input_data(key, value);
+        player.set_global_input_data_ref(key, value);
     }
 }
 

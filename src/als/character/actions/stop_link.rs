@@ -605,6 +605,7 @@ fn sample_transition_stack(
     assets: &crate::standing_source::SourceMontageAssets,
     clips: &Assets<bevy_animation_graph::core::animation_clip::GraphClip>,
     skeletons: &Assets<bevy_animation_graph::core::skeleton::Skeleton>,
+    mut references: Option<&mut crate::standing_source::MontageReferences>,
 ) -> Option<(
     bevy_animation_graph::core::pose::Pose,
     crate::extensions::AnimationContextState,
@@ -615,12 +616,13 @@ fn sample_transition_stack(
         .iter()
         .filter(|entry| entry.active && entry.weight > MONTAGE_EVALUATION_WEIGHT_THRESHOLD)
         .map(|entry| {
-            crate::standing_source::sample_source_montage(
+            crate::standing_source::sample_source_montage_with_references(
                 source_transition_sequence(entry),
                 entry.clip_time,
                 assets,
                 clips,
                 skeletons,
+                references.as_deref_mut(),
             )
             .map(|(pose, mut context)| {
                 for sample in &mut context.asset_samples {
@@ -673,7 +675,11 @@ fn bridge_root_transition_slot_samples(
     mut samplers: Query<&mut AlsRootTransitionSlotSampler>,
     mut target_players: Query<&mut AnimationGraphPlayer>,
     mut commands: Commands,
+    mut references: Local<crate::standing_source::MontageReferences>,
 ) {
+    if clips.is_changed() || skeletons.is_changed() {
+        references.clear();
+    }
     for mut sampler in &mut samplers {
         let Ok(mut target_player) = target_players.get_mut(sampler.target_player) else {
             continue;
@@ -692,7 +698,13 @@ fn bridge_root_transition_slot_samples(
                 .insert(AlsRootTransitionSlotRuntime::default());
             continue;
         };
-        let sample = sample_transition_stack(stack, &montage_assets, &clips, &skeletons);
+        let sample = sample_transition_stack(
+            stack,
+            &montage_assets,
+            &clips,
+            &skeletons,
+            Some(&mut references),
+        );
         let Some((pose, context, weight)) = sample else {
             if stack
                 .entries
@@ -1762,6 +1774,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transition_uses_the_replaced_reference_in_the_next_sample() {
+        use bevy_animation_graph::core::{animation_clip::GraphClip, skeleton::Skeleton};
+
+        let mut app = crate::standing_source::tests::loaded_montage_app();
+        app.add_systems(Update, bridge_root_transition_slot_samples);
+        let mut transition = AlsTransitionPlayback::standing_dynamic(0.0);
+        transition.clip_time = 0.25;
+        transition.weight = 1.0;
+        let montage = &crate::standing_source::MONTAGES[source_transition_sequence(&transition)];
+        let character = app
+            .world_mut()
+            .spawn(AlsTransitionMontageStack {
+                entries: vec![transition],
+                ..default()
+            })
+            .id();
+        let player = app
+            .world_mut()
+            .spawn(AnimationGraphPlayer::new(Handle::default()))
+            .id();
+        app.world_mut().spawn(AlsRootTransitionSlotSampler {
+            character,
+            target_player: player,
+            reported_unready: false,
+        });
+        let slot_pose = |app: &App| {
+            app.world()
+                .get::<AnimationGraphPlayer>(player)
+                .unwrap()
+                .get_global_input_data(GENERATED_TRANSITION_SLOT_POSE_KEY)
+                .unwrap()
+                .as_pose()
+                .unwrap()
+                .clone()
+        };
+        app.update();
+        let before = slot_pose(&app);
+        app.update();
+        assert_eq!(slot_pose(&app), before);
+
+        let server = app.world().resource::<AssetServer>();
+        let clip = server
+            .get_handle::<GraphClip>(crate::als_asset_path(&montage.clip))
+            .unwrap();
+        let reference = server
+            .get_handle::<GraphClip>(crate::als_asset_path(
+                montage.reference_clip.as_deref().unwrap(),
+            ))
+            .unwrap();
+        {
+            let mut clips = app.world_mut().resource_mut::<Assets<GraphClip>>();
+            let replacement = clips.get(&clip).unwrap().clone();
+            clips.insert(reference.id(), replacement).unwrap();
+        }
+        let world = app.world();
+        let (expected, _, _) = sample_transition_stack(
+            world.get::<AlsTransitionMontageStack>(character).unwrap(),
+            world.resource::<crate::standing_source::SourceMontageAssets>(),
+            world.resource::<Assets<GraphClip>>(),
+            world.resource::<Assets<Skeleton>>(),
+            None,
+        )
+        .unwrap();
+        assert_ne!(before, expected);
+        app.update();
+        assert_eq!(slot_pose(&app), expected);
     }
 
     #[test]

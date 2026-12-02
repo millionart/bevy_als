@@ -126,6 +126,15 @@ impl AlsAnimationLod {
         self.level
     }
 
+    #[cfg(test)]
+    pub(crate) fn omitting_for_test(skeleton: AssetId<Skeleton>, bone: BoneId) -> Self {
+        Self {
+            level: 1,
+            omitted: Some((skeleton, Arc::new(HashSet::from([bone])))),
+            ..default()
+        }
+    }
+
     pub(crate) fn camera_distance(&self) -> Option<f32> {
         self.camera_distance
     }
@@ -512,6 +521,7 @@ mod tests {
             Some(&lod),
             None,
             None,
+            None,
             || {
                 check(
                     SourceApplyAdditiveNode {
@@ -607,6 +617,7 @@ mod tests {
                     lod,
                     None,
                     codec,
+                    None,
                     || sample_graph_clip_curves(player, Some(clip), &AlsPoseCurves::default(), 0.0),
                 );
                 assert_eq!(curves.contains_key(&foot_planted), lod.is_none());
@@ -756,7 +767,7 @@ mod tests {
         assert_eq!((near_animated_bones, far_animated_bones), (79, 49));
         let clip_bones: HashSet<_> = clip.curves().keys().copied().map(BoneId::from).collect();
         let sampled =
-            inputs.evaluate_with_skeleton_layouts(player, &layouts, Some(lod), None, None, || {
+            inputs.evaluate_with_skeleton_layouts(player, &layouts, Some(lod), None, None, None, || {
                 sample_pose(clip, 0.2)
             });
         assert_eq!(sampled.bones.len(), 49);

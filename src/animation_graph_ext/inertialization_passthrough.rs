@@ -124,6 +124,19 @@ impl InertializationPassthroughNode {
             || self.expose_context_curves
             || self.exposed_output_data.iter().any(|value| value == curve)
     }
+
+    fn publish_outputs(&self, ctx: &mut NodeContext, pose: Pose, context: &AnimationContextState) {
+        ctx.set_time(pose.timestamp);
+        ctx.set_data_fwd(self.output.clone(), pose);
+        for curve in &self.curve_names {
+            if self.expose_output(curve) {
+                ctx.set_data_fwd(
+                    curve.clone(),
+                    context.curves[&crate::extensions::SourceCurveName::from(curve.as_str())],
+                );
+            }
+        }
+    }
 }
 
 fn optional_global_f32(ctx: &NodeContext, key: &str) -> f32 {
@@ -601,15 +614,36 @@ impl NodeLike for InertializationPassthroughNode {
             };
             source_context.curves.insert(curve.clone().into(), value);
         }
-        let delta = source_delta(&time_update);
         let request_epoch = optional_global_f32(&ctx, &self.request_epoch_key);
-        let request_duration = optional_global_f32(&ctx, &self.request_duration_key);
         let frame = ctx.graph_context.frame_index();
         let evaluate_pose = ctx
             .graph_context
             .global_input_data
             .get("animation.evaluate_pose")
             .is_none_or(|value| value.as_bool().unwrap_or(true));
+        if !evaluate_pose
+            && super::sync_group_phase::source_sync_preview(&ctx)
+            && source_context.inertialization_request.is_none()
+            && source_context.skipped_cached_pose_request.is_none()
+        {
+            let last_request_epoch = ctx
+                .state::<SourceInertializationState>()
+                .ok()
+                .map_or(0.0, |state| state.last_request_epoch);
+            if request_epoch <= last_request_epoch + f32::EPSILON {
+                // The isolated preview returns the source pose and does not use visual history.
+                self.publish_outputs(&mut ctx, source_pose, &source_context);
+                ctx.replace_state(SourceInertializationState {
+                    last_update_frame: Some(frame),
+                    last_request_epoch,
+                    context: Arc::new(source_context),
+                    ..Default::default()
+                })?;
+                return Ok(());
+            }
+        }
+        let delta = source_delta(&time_update);
+        let request_duration = optional_global_f32(&ctx, &self.request_duration_key);
         let graph_request = source_context
             .inertialization_request
             .take()
@@ -862,20 +896,10 @@ impl NodeLike for InertializationPassthroughNode {
                 output
             }
         };
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(self.output.clone(), pose);
         source_context.skipped_cached_pose_request = skipped_cached_pose_request;
-        let context = source_context;
-        for curve in &self.curve_names {
-            if self.expose_output(curve) {
-                ctx.set_data_fwd(
-                    curve.clone(),
-                    context.curves[&crate::extensions::SourceCurveName::from(curve.as_str())],
-                );
-            }
-        }
+        self.publish_outputs(&mut ctx, pose, &source_context);
         ctx.state_mut_or_else(SourceInertializationState::default)?
-            .context = Arc::new(context);
+            .context = Arc::new(source_context);
         Ok(())
     }
 

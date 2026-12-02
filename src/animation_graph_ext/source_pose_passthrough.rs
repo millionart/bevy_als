@@ -79,19 +79,8 @@ impl NodeLike for SourcePosePassthroughNode {
                 .to_mut()
                 .insert("animation.evaluate_pose".to_owned(), DataValue::Bool(false));
             let current = super::pre_rig_sharing::sync_preview_ticks(&ctx, || {
-                let snapshot = ctx
-                    .graph_context
-                    .context_arena
-                    .get_ref()
-                    .reflect_clone()
-                    .map_err(|error| GraphError::UnknownErrorNode {
-                        graph: ctx.graph_context.context_id,
-                        node: ctx.node_id,
-                        error: format!("source sync snapshot failed: {error}"),
-                    })?;
-                let mut snapshot = snapshot
-                    .take::<GraphContextArena>()
-                    .map_err(|_| GraphError::MissingStateValue)?;
+                let mut snapshot =
+                    GraphContextArena::clone(ctx.graph_context.context_arena.get_ref());
                 let mut gizmos = DeferredGizmos::default();
                 let mut preview_ctx = ctx.clone();
                 preview_ctx.graph_context.context_arena = (&mut snapshot).into();
@@ -102,7 +91,7 @@ impl NodeLike for SourcePosePassthroughNode {
                     &self.input,
                     &self.linked_pose_cache_order,
                 )?;
-                preview_ctx.data_back(self.input.clone())?;
+                preview_ctx.ensure_input_data(self.input.clone())?;
                 let mut current = pose_input_context(&preview_ctx, &self.input)
                     .map(|context| context.sync_players.clone())
                     .unwrap_or_default();
@@ -216,9 +205,9 @@ impl NodeLike for SourcePosePassthroughNode {
                 &self.linked_pose_cache_order,
             )?;
         }
-        let pose = source_ctx.data_back(self.input.clone())?.into_pose()?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(self.output.clone(), pose);
+        let pose = source_ctx.cached_data_back(self.input.clone())?;
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd(self.output.clone(), pose);
         if let Some(mut context) = pose_input_context_state(&source_ctx, &self.input) {
             if self.synchronize_groups {
                 order_source_sync_players(&source_ctx, &mut context.sync_players);

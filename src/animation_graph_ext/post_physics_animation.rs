@@ -706,6 +706,7 @@ pub fn evaluate_players<F: QueryFilter>(
     resources: SystemResources,
     timing: Option<ResMut<GraphEvaluationTime>>,
     mut skeleton_layouts: Local<Option<Arc<SourceSkeletonLayouts>>>,
+    mut pose_cache_indices: Local<Option<Arc<super::source_cached_pose::PoseCacheIndices>>>,
     sharing: Option<Res<AlsAnimationSharingSettings>>,
     pre_rig_sharing: Option<Res<AlsPreRigSharingSettings>>,
     clip_samples: Local<Arc<SharedClipSamples>>,
@@ -717,6 +718,12 @@ pub fn evaluate_players<F: QueryFilter>(
     if resources.skeleton_assets.is_changed() {
         *skeleton_layouts = None;
     }
+    // The system advances its change tick even when there are no players.
+    if resources.animation_graph_assets.is_changed()
+        || resources.state_machine_assets.is_changed()
+    {
+        *pose_cache_indices = None;
+    }
     if players.is_empty() {
         if previous_batch.take().is_some() {
             clip_samples.pre_rig_sharing.begin_frame(false, AssetRevision::Stable);
@@ -726,6 +733,11 @@ pub fn evaluate_players<F: QueryFilter>(
     }
     let skeleton_layouts = &*skeleton_layouts
         .get_or_insert_with(|| Arc::new(SourceSkeletonLayouts::new(&resources.skeleton_assets)));
+    let pose_cache_indices = &*pose_cache_indices.get_or_insert_with(|| {
+        Arc::new(super::source_cached_pose::PoseCacheIndices::new(
+            &resources.animation_graph_assets,
+        ))
+    });
     let pre_rig_enabled = sharing.as_ref().is_some_and(|settings| settings.enabled)
         && pre_rig_sharing.as_ref().is_some_and(|settings| settings.enabled)
         && players.iter().nth(1).is_some();
@@ -810,7 +822,7 @@ pub fn evaluate_players<F: QueryFilter>(
                     if delta.is_some() {
                         player.set_global_input_data("animation.delta_seconds", 0.0_f32);
                     }
-                    inputs.evaluate_with_skeleton_layouts(entity, skeleton_layouts, lod, clip_samples, acl_animations, || {
+                    inputs.evaluate_with_skeleton_layouts(entity, skeleton_layouts, lod, clip_samples, acl_animations, Some(pose_cache_indices), || {
                         with_actor_scope(actor_scope.clone(), || {
                             run_animation_player(
                                 entity,
@@ -853,7 +865,7 @@ pub fn evaluate_players<F: QueryFilter>(
                         let started = rate.as_ref().and_then(|rate| rate.measure_cost.then(std::time::Instant::now));
                         let mut animation_time = Time::default();
                         animation_time.advance_by(std::time::Duration::from_secs_f32(elapsed.max(0.0)));
-                        inputs.evaluate_with_skeleton_layouts(entity, skeleton_layouts, lod, clip_samples, acl_animations, || {
+                        inputs.evaluate_with_skeleton_layouts(entity, skeleton_layouts, lod, clip_samples, acl_animations, Some(pose_cache_indices), || {
                             with_actor_scope(actor_scope, || {
                                 run_animation_player(entity, player.reborrow(), &animation_time, &resources)
                             })
@@ -1016,11 +1028,8 @@ fn apply_animation_to_visible_targets(
             Some(RigTransform { translation: local.translation * (state.meters_per_unit() * 100.0),
                 rotation: rig_normalize(local.rotation), ..local })
         });
-        if let Some(value) = bone.translation {
-            transform.translation = value;
-        }
-        if let Some(value) = bone.rotation {
-            transform.rotation = if gate.is_some() {
+        let rotation = bone.rotation.map(|value| {
+            if gate.is_some() {
                 let value = value.as_dquat();
                 #[cfg(target_arch = "aarch64")]
                 let value = crate::extensions::control_rig_hierarchy::rig_normalize(value);
@@ -1034,11 +1043,14 @@ fn apply_animation_to_visible_targets(
                 value.as_quat()
             } else {
                 value
-            };
-        }
-        if let Some(value) = bone.scale {
-            transform.scale = value;
-        }
+            }
+        });
+        let applied = Transform {
+            translation: bone.translation.unwrap_or(transform.translation),
+            rotation: rotation.unwrap_or(transform.rotation),
+            scale: bone.scale.unwrap_or(transform.scale),
+        };
+        transform.set_if_neq(applied);
         let precise = precise
             .zip(bone.rotation)
             .map(|(local_cm, graph_rotation)| {
@@ -1956,6 +1968,26 @@ mod tests {
         assert_eq!(published.scale, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(world.get::<Transform>(missing).unwrap().rotation, unchanged);
         assert_eq!(world.get::<Transform>(other_bone).unwrap().rotation, input);
+        let changed_at = world
+            .entity(bone)
+            .get_ref::<Transform>()
+            .unwrap()
+            .last_changed();
+        world
+            .run_system_once(apply_animation_to_visible_targets)
+            .unwrap();
+        assert_eq!(
+            world.entity(bone).get_ref::<Transform>().unwrap().last_changed(),
+            changed_at
+        );
+        world.get_mut::<Transform>(bone).unwrap().translation = Vec3::ZERO;
+        world
+            .run_system_once(apply_animation_to_visible_targets)
+            .unwrap();
+        assert_eq!(
+            world.get::<Transform>(bone).unwrap().translation,
+            Vec3::new(1.0, 2.0, 3.0)
+        );
         assert_eq!(
             world
                 .get::<AnimationGraphPlayer>(character)

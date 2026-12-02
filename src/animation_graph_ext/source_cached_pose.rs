@@ -1,12 +1,15 @@
-use bevy::prelude::*;
+use std::sync::{Arc, OnceLock};
+
+use bevy::{platform::collections::HashMap, prelude::*};
 use bevy_animation_graph::core::{
     animation_graph::{AnimationGraph, NodeId, SourcePin, TargetPin},
     animation_node::{AnimationNode, NodeLike, ReflectNodeLike},
     context::{
         graph_context_arena::GraphContextId,
         new_context::{GraphContext, NodeContext},
+        node_caches::CachedOutput,
         node_states::StateKey,
-        spec_context::SpecContext,
+        spec_context::{NodeInput, SpecContext, SpecResources},
     },
     edge_data::DataSpec,
     errors::GraphError,
@@ -22,6 +25,94 @@ use crate::extensions::source_instance::linked_instance_context;
 
 pub const CACHED_POSE_VALUE: &str = "__als_source_cached_pose";
 
+type PoseInputs = OnceLock<Result<Arc<[TargetPin]>, GraphError>>;
+type LinkedSchedule = Arc<[(NodeId, SourcePin, bool)]>;
+
+struct GraphCacheNames {
+    by_name: HashMap<String, NodeId>,
+    by_key: HashMap<String, NodeId>,
+    has_uses: bool,
+    pose_inputs: HashMap<NodeId, PoseInputs>,
+    linked_schedules: HashMap<NodeId, OnceLock<LinkedSchedule>>,
+}
+
+#[doc(hidden)]
+pub struct PoseCacheIndices(HashMap<usize, GraphCacheNames>);
+
+impl PoseCacheIndices {
+    pub(crate) fn new(assets: &Assets<AnimationGraph>) -> Self {
+        Self(
+            assets
+                .iter()
+                .map(|(_, graph)| {
+                    let mut names = GraphCacheNames {
+                        by_name: HashMap::with_capacity(graph.nodes.len()),
+                        by_key: HashMap::default(),
+                        has_uses: false,
+                        pose_inputs: HashMap::default(),
+                        linked_schedules: HashMap::default(),
+                    };
+                    for (&id, node) in &graph.nodes {
+                        names.by_name.entry(node.name.clone()).or_insert(id);
+                        if let Some(save) = node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>() {
+                            names
+                                .by_key
+                                .entry(saved_cache_key(save, &node.name).to_owned())
+                                .or_insert(id);
+                        }
+                        let is_use = is_cached_pose_use(node);
+                        names.has_uses |= is_use;
+                        if !is_use {
+                            names.pose_inputs.insert(id, OnceLock::new());
+                        }
+                        if node.try_inner_downcast_ref::<super::SourcePosePassthroughNode>()
+                            .is_some_and(|pose| pose.synchronize_groups || !pose.linked_pose_cache_order.is_empty())
+                        {
+                            names.linked_schedules.insert(id, OnceLock::new());
+                        }
+                    }
+                    (std::ptr::from_ref(graph) as usize, names)
+                })
+                .collect(),
+        )
+    }
+}
+
+fn with_cache_names<T>(graph: &AnimationGraph, lookup: impl FnOnce(&GraphCacheNames) -> T) -> Option<T> {
+    // The index is rebuilt when the graph asset storage changes.
+    super::source_gameplay_tag_input::with_pose_cache_indices(|indices| {
+        indices.0.get(&(std::ptr::from_ref(graph) as usize)).map(lookup)
+    })
+    .flatten()
+}
+
+fn named_cache_node<'a>(graph: &'a AnimationGraph, name: &str) -> Option<&'a AnimationNode> {
+    if let Some(id) = with_cache_names(graph, |nodes| nodes.by_name.get(name).copied()) {
+        return id.and_then(|id| graph.nodes.get(&id));
+    }
+    graph.nodes.values().find(|node| node.name == name)
+}
+
+fn saved_pose_node<'a>(graph: &'a AnimationGraph, key: &str) -> Option<&'a AnimationNode> {
+    if let Some(id) = with_cache_names(graph, |nodes| nodes.by_key.get(key).copied()) {
+        return id.and_then(|id| graph.nodes.get(&id));
+    }
+    graph.nodes.values().find(|node| {
+        node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>()
+            .is_some_and(|cache| saved_cache_key(cache, &node.name) == key)
+    })
+}
+
+fn is_cached_pose_use(node: &AnimationNode) -> bool {
+    node.try_inner_downcast_ref::<SourceScopedCachedPoseUseNode>().is_some()
+        || node.try_inner_downcast_ref::<SourceCachedPoseUseNode>().is_some()
+}
+
+fn has_cached_pose_uses(graph: &AnimationGraph) -> bool {
+    with_cache_names(graph, |nodes| nodes.has_uses)
+        .unwrap_or_else(|| graph.nodes.values().any(is_cached_pose_use))
+}
+
 struct CachedUpdateRequest<'a> {
     owner: (GraphContextId, NodeId),
     ctx: NodeContext<'a>,
@@ -30,6 +121,25 @@ struct CachedUpdateRequest<'a> {
     scoped: bool,
     weight: f32,
     forward: bool,
+}
+
+fn static_pose_inputs(
+    ctx: &NodeContext,
+    node: &AnimationNode,
+) -> Result<Vec<TargetPin>, GraphError> {
+    let resources = ctx.graph_context.resources;
+    Ok(node
+        .new_spec(SpecResources {
+            graph_assets: &resources.animation_graph_assets,
+            fsm_assets: &resources.state_machine_assets,
+        })?
+        .sorted_inputs()
+        .into_iter()
+        .filter_map(|input| match input {
+            NodeInput::Data(pin, DataSpec::Pose) => Some(TargetPin::NodeData(node.id, pin)),
+            _ => None,
+        })
+        .collect())
 }
 
 fn collect_cached_requests<'a>(
@@ -61,20 +171,14 @@ fn collect_cached_requests<'a>(
     if let Some((name, key, scoped)) = request {
         let owner = if scoped {
             let requested = requested_cache_key(name, key);
-            let local = graph.nodes.values().find(|node| {
-                node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>()
-                    .is_some_and(|cache| saved_cache_key(cache, &node.name) == requested)
-            });
+            let local = saved_pose_node(graph, requested);
             local
                 .map(|node| (ctx.graph_context.context_id, node.id))
                 .or_else(|| {
                     scoped_cache_context(ctx, requested).map(|(context, _, node)| (context, node))
                 })
         } else {
-            graph
-                .nodes
-                .values()
-                .find(|node| node.name == name)
+            named_cache_node(graph, name)
                 .map(|node| (ctx.graph_context.context_id, node.id))
         }
         .ok_or_else(|| cache_error(ctx, format!("Cached update target is missing: {name}")))?;
@@ -108,33 +212,38 @@ fn collect_cached_requests<'a>(
                 node.forward_requests_through_skipped_cached_poses
             });
         let node_ctx = ctx.graph_context.create_node_context(*id);
-        let inputs =
-            match crate::extensions::source_pose_nodes::cached_update_branch_weights(&node_ctx)? {
-                Some(weights) => weights,
-                None => node
-                    .new_spec(
-                        bevy_animation_graph::core::context::spec_context::SpecResources {
-                            graph_assets: &ctx.graph_context.resources.animation_graph_assets,
-                            fsm_assets: &ctx.graph_context.resources.state_machine_assets,
-                        },
-                    )?
-                    .sorted_inputs()
-                    .into_iter()
-                    .filter_map(|input| match input {
-                        bevy_animation_graph::core::context::spec_context::NodeInput::Data(
-                            pin,
-                            DataSpec::Pose,
-                        ) => Some((pin, 1.0)),
-                        _ => None,
-                    })
-                    .collect(),
-            };
-        for (pin, factor) in inputs {
+        let mut visit = |target: &TargetPin, factor: f32| -> Result<(), GraphError> {
             if factor <= 1e-5 {
-                continue;
+                return Ok(());
             }
-            if let Some(source) = graph.edges_inverted.get(&TargetPin::NodeData(*id, pin)) {
+            if let Some(source) = graph.edges_inverted.get(target) {
                 collect_cached_requests(ctx, source, weight * factor, forward, requests, path)?;
+            }
+            Ok(())
+        };
+        if let Some(inputs) =
+            crate::extensions::source_pose_nodes::cached_update_branch_weights(&node_ctx)?
+        {
+            for (pin, factor) in inputs {
+                visit(&TargetPin::NodeData(*id, pin), factor)?;
+            }
+        } else {
+            let cached = with_cache_names(graph, |names| {
+                names.pose_inputs.get(id).map(|entry| {
+                    entry
+                        .get_or_init(|| static_pose_inputs(ctx, node).map(Arc::from))
+                        .clone()
+                })
+            })
+            .flatten();
+            if let Some(targets) = cached {
+                for target in targets?.iter() {
+                    visit(target, 1.0)?;
+                }
+            } else {
+                for target in static_pose_inputs(ctx, node)? {
+                    visit(&target, 1.0)?;
+                }
             }
         }
     }
@@ -201,6 +310,31 @@ pub(crate) fn prewarm_linked_pose_caches(
     order: &[String],
 ) -> Result<(), GraphError> {
     let graph = ctx.graph_context.graph;
+    // The submission order belongs to this node in the indexed graph asset.
+    let cached = with_cache_names(graph, |names| {
+        names.linked_schedules.get(&ctx.node_id).map(|slot| {
+            slot.get_or_init(|| compile_linked_schedule(graph, order)).clone()
+        })
+    }).flatten();
+    if let Some(schedule) = cached {
+        return prewarm_linked_from_schedule(
+            ctx, input, schedule.iter().map(|(id, source, linked)| (*id, source, *linked)),
+        );
+    }
+    let schedule = linked_pose_schedule(graph, order);
+    prewarm_linked_from_schedule(ctx, input, schedule.into_iter().map(|(_, id, source, linked)| (id, source, linked)))
+}
+
+fn compile_linked_schedule(graph: &AnimationGraph, order: &[String]) -> LinkedSchedule {
+    linked_pose_schedule(graph, order).into_iter()
+        .map(|(_, id, source, linked)| (id, (*source).clone(), linked))
+        .collect()
+}
+
+fn linked_pose_schedule<'g>(
+    graph: &'g AnimationGraph,
+    order: &[String],
+) -> Vec<(usize, NodeId, &'g SourcePin, bool)> {
     let mut schedule = graph
         .nodes
         .values()
@@ -222,9 +356,22 @@ pub(crate) fn prewarm_linked_pose_caches(
         })
         .collect::<Vec<_>>();
     if !schedule.iter().any(|(_, _, _, linked)| *linked) {
-        return Ok(());
+        return Vec::new();
     }
     schedule.sort_by_key(|(rank, ..)| *rank);
+    schedule
+}
+
+fn prewarm_linked_from_schedule<'s>(
+    ctx: &NodeContext,
+    input: &str,
+    schedule: impl Iterator<Item = (NodeId, &'s SourcePin, bool)>,
+) -> Result<(), GraphError> {
+    let mut schedule = schedule.peekable();
+    if schedule.peek().is_none() {
+        return Ok(());
+    }
+    let graph = ctx.graph_context.graph;
     let Some(source) = graph
         .edges_inverted
         .get(&TargetPin::NodeData(ctx.node_id, input.to_owned()))
@@ -241,7 +388,7 @@ pub(crate) fn prewarm_linked_pose_caches(
         &mut default(),
     )?;
     let mut linked = Vec::new();
-    for (_, cache, source, is_linked) in schedule {
+    for (cache, source, is_linked) in schedule {
         let Some(index) = requests
             .iter()
             .position(|request| request.owner == (ctx.graph_context.context_id, cache))
@@ -269,13 +416,7 @@ pub(crate) fn prewarm_input_cached_poses(
     ctx: &NodeContext,
     inputs: impl IntoIterator<Item = (String, f32)>,
 ) -> Result<(), GraphError> {
-    if !ctx.graph_context.graph.nodes.values().any(|node| {
-        node.try_inner_downcast_ref::<SourceScopedCachedPoseUseNode>()
-            .is_some()
-            || node
-                .try_inner_downcast_ref::<SourceCachedPoseUseNode>()
-                .is_some()
-    }) {
+    if !has_cached_pose_uses(ctx.graph_context.graph) {
         return Ok(());
     }
     let mut requests = Vec::new();
@@ -309,13 +450,7 @@ pub(crate) fn prewarm_graph_cached_poses<'a>(
     let mut requests = Vec::new();
     let parent_weight = crate::extensions::interruptible_fsm::current_machine_weight();
     for (ctx, weight) in contexts {
-        if !ctx.graph_context.graph.nodes.values().any(|node| {
-            node.try_inner_downcast_ref::<SourceScopedCachedPoseUseNode>()
-                .is_some()
-                || node
-                    .try_inner_downcast_ref::<SourceCachedPoseUseNode>()
-                    .is_some()
-        }) {
+        if !has_cached_pose_uses(ctx.graph_context.graph) {
             continue;
         }
         for (pin, kind) in ctx.graph_context.graph.io_spec.iter_output_data() {
@@ -526,10 +661,7 @@ fn scoped_cache_context<'a>(
             .resources
             .animation_graph_assets
             .get(graph_id)?;
-        let cache = graph.nodes.values().find(|node| {
-            node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>()
-                .is_some_and(|cache| saved_cache_key(cache, &node.name) == key)
-        })?;
+        let cache = saved_pose_node(graph, key)?;
         (linked_instance_context(ctx, context_id) == Some(owner))
             .then_some((context_id, graph, cache.id))
     })
@@ -558,10 +690,7 @@ fn update_cached_pose<'a>(
     cache_node: &str,
 ) -> Result<&'a AnimationNode, GraphError> {
     let graph = ctx.graph_context.graph;
-    let cache = graph
-        .nodes
-        .values()
-        .find(|node| node.name == cache_node)
+    let cache = named_cache_node(graph, cache_node)
         .ok_or_else(|| cache_error(ctx, format!("cached pose node is missing: {cache_node}")))?;
     let cache_id = cache.id;
     let key = ctx.graph_context.state_key;
@@ -589,21 +718,27 @@ fn read_cached_pose<'a>(
     ctx: &'a NodeContext,
     cache_id: NodeId,
     cache_node: &str,
-) -> Result<&'a Pose, GraphError> {
+) -> Result<&'a CachedOutput, GraphError> {
     ctx.graph_context
         .node_caches()
-        .get_output_data_ref(
+        .get_cached_output(
             cache_id,
             ctx.graph_context.state_key,
             CACHED_POSE_VALUE,
         )
-        .ok_or_else(|| cache_error(ctx, format!("cached pose is missing: {cache_node}")))?
-        .as_pose()
+        .ok_or_else(|| cache_error(ctx, format!("cached pose is missing: {cache_node}")))
+}
+
+fn cached_pose_output<'a>(
+    ctx: &'a mut NodeContext,
+    cache_node: &str,
+) -> Result<&'a CachedOutput, GraphError> {
+    let cache = update_cached_pose(ctx, cache_node)?;
+    read_cached_pose(ctx, cache.id, cache_node)
 }
 
 pub fn resolve_cached_pose(ctx: &mut NodeContext, cache_node: &str) -> Result<Pose, GraphError> {
-    let cache = update_cached_pose(ctx, cache_node)?;
-    read_cached_pose(ctx, cache.id, cache_node).cloned()
+    cached_pose_output(ctx, cache_node)?.as_pose().cloned()
 }
 
 pub(crate) fn prewarm_cached_pose(ctx: &mut NodeContext, cache_node: &str) -> Result<(), GraphError> {
@@ -617,7 +752,7 @@ pub(crate) fn prewarm_cached_pose(ctx: &mut NodeContext, cache_node: &str) -> Re
     {
         return Ok(());
     }
-    read_cached_pose(ctx, cache.id, cache_node).map(|_| ())
+    read_cached_pose(ctx, cache.id, cache_node)?.as_pose().map(|_| ())
 }
 
 pub(crate) fn prewarm_scoped_cached_pose(
@@ -626,10 +761,7 @@ pub(crate) fn prewarm_scoped_cached_pose(
     cache_key: &str,
 ) -> Result<(), GraphError> {
     let requested_key = requested_cache_key(cache_node, cache_key);
-    let local_cache = ctx.graph_context.graph.nodes.values().find(|node| {
-        node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>()
-            .is_some_and(|value| saved_cache_key(value, &node.name) == requested_key)
-    });
+    let local_cache = saved_pose_node(ctx.graph_context.graph, requested_key);
     if let Some(local_cache) = local_cache {
         return prewarm_cached_pose(ctx, &local_cache.name);
     }
@@ -655,31 +787,34 @@ pub fn resolve_scoped_cached_pose(
     cache_node: &str,
     cache_key: &str,
 ) -> Result<Pose, GraphError> {
+    scoped_cached_pose_output(ctx, cache_node, cache_key)?.as_pose().cloned()
+}
+
+fn scoped_cached_pose_output<'a>(
+    ctx: &'a mut NodeContext,
+    cache_node: &str,
+    cache_key: &str,
+) -> Result<&'a CachedOutput, GraphError> {
     let requested_key = requested_cache_key(cache_node, cache_key);
-    let local_cache = ctx.graph_context.graph.nodes.values().find(|node| {
-        node.try_inner_downcast_ref::<SourceCachedPoseSaveNode>()
-            .is_some_and(|value| saved_cache_key(value, &node.name) == requested_key)
-    });
+    let local_cache = saved_pose_node(ctx.graph_context.graph, requested_key);
     if let Some(local_cache) = local_cache {
-        return resolve_cached_pose(ctx, &local_cache.name);
+        return cached_pose_output(ctx, &local_cache.name);
     }
-    let (context_id, graph, cache_id) =
+    let (context_id, _, cache_id) =
         scoped_cache_context(ctx, requested_key).ok_or_else(|| {
             cache_error(
                 ctx,
                 format!("scoped cached pose node is missing: {cache_node}"),
             )
         })?;
-    let scoped_context = GraphContext {
-        context_id,
-        graph,
-        ..ctx.graph_context.clone()
-    }
-    .with_state_key(StateKey::Default);
-    if !scoped_context
-        .node_caches()
-        .is_updated(cache_id, StateKey::Default)
-    {
+    let caches = &ctx
+        .graph_context
+        .context_arena
+        .get_ref()
+        .get_context(context_id)
+        .expect("scoped cached pose graph context")
+        .node_caches;
+    if !caches.is_updated(cache_id, StateKey::Default) {
         return Err(cache_error(
             ctx,
             format!(
@@ -687,12 +822,9 @@ pub fn resolve_scoped_cached_pose(
             ),
         ));
     }
-    scoped_context
-        .node_caches()
-        .get_output_data_ref(cache_id, StateKey::Default, CACHED_POSE_VALUE)
-        .ok_or_else(|| cache_error(ctx, format!("scoped cached pose is missing: {cache_node}")))?
-        .as_pose()
-        .cloned()
+    caches
+        .get_cached_output(cache_id, StateKey::Default, CACHED_POSE_VALUE)
+        .ok_or_else(|| cache_error(ctx, format!("scoped cached pose is missing: {cache_node}")))
 }
 
 #[derive(Reflect, Clone, Debug, Default)]
@@ -706,9 +838,9 @@ pub struct SourceCachedPoseSaveNode {
 
 impl NodeLike for SourceCachedPoseSaveNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = ctx.data_back("Pose")?.into_pose()?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(CACHED_POSE_VALUE, pose);
+        let pose = ctx.cached_data_back("Pose")?;
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd(CACHED_POSE_VALUE, pose);
         if let Some(mut context) = pose_input_context_state(&ctx, "Pose") {
             if let Some(order) = self.submission_order {
                 let owner = ctx.graph_context.context_id;
@@ -757,9 +889,9 @@ pub struct SourceScopedCachedPoseUseNode {
 
 impl NodeLike for SourceScopedCachedPoseUseNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = resolve_scoped_cached_pose(&mut ctx, &self.cache_node, &self.cache_key)?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd("Pose", pose);
+        let pose = scoped_cached_pose_output(&mut ctx, &self.cache_node, &self.cache_key)?.clone();
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd("Pose", pose);
         let mut context = scoped_cached_context_state(&mut ctx, &self.cache_node, &self.cache_key)
             .unwrap_or_default();
         merge_context_defaults(&mut context, &self.context_defaults);
@@ -779,9 +911,9 @@ impl NodeLike for SourceScopedCachedPoseUseNode {
 
 impl NodeLike for SourceCachedPoseUseNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = resolve_cached_pose(&mut ctx, &self.cache_node)?;
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd("Pose", pose);
+        let pose = cached_pose_output(&mut ctx, &self.cache_node)?.clone();
+        ctx.set_time(pose.as_pose()?.timestamp);
+        ctx.set_cached_data_fwd("Pose", pose);
         if let Some(context) = cached_context_state(&mut ctx, &self.cache_node) {
             ctx.replace_state(context)?;
         }
@@ -801,6 +933,37 @@ impl NodeLike for SourceCachedPoseUseNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_schedule_preserves_the_authored_cache_order() {
+        let mut graph = AnimationGraph::new();
+        let producer = AnimationNode::new("linked", super::super::SourceLinkedInputPoseNode::default());
+        let output = AnimationNode::new("output", super::super::SourcePosePassthroughNode {
+            synchronize_groups: true,
+            ..default()
+        });
+        let save = |name: &str, submission_order| AnimationNode::new(name, SourceCachedPoseSaveNode {
+            cache_key: name.to_owned(), submission_order: Some(submission_order),
+        });
+        let a = save("a", 0);
+        let b = save("b", 1);
+        let (first_id, second_id, producer_id, output_id) = (a.id, b.id, producer.id, output.id);
+        for node in [producer, a, b, output] {
+            graph.add_node(node);
+        }
+        graph.add_node_parameter_edge(producer_id, "Pose", first_id, "Pose");
+        graph.add_node_parameter_edge(producer_id, "Pose", second_id, "Pose");
+        let mut assets = Assets::<AnimationGraph>::default();
+        let handle = assets.add(graph);
+        let graph = assets.get(&handle).unwrap();
+        let index = PoseCacheIndices::new(&assets);
+        let slot = &index.0[&(std::ptr::from_ref(graph) as usize)].linked_schedules[&output_id];
+        let authored = slot.get_or_init(|| compile_linked_schedule(graph, &["b".into(), "a".into()]));
+        assert_eq!(authored.iter().map(|(id, ..)| *id).collect::<Vec<_>>(), [second_id, first_id]);
+        assert!(authored.iter().all(|(_, _, linked)| *linked));
+        let fallback = linked_pose_schedule(graph, &[]);
+        assert_eq!(fallback.iter().map(|(_, id, ..)| *id).collect::<Vec<_>>(), [first_id, second_id]);
+    }
 
     #[derive(Reflect, Clone, Debug, Default)]
     #[reflect(Default, NodeLike)]
@@ -822,6 +985,136 @@ mod tests {
         fn display_name(&self) -> String {
             "Cache weight probe".into()
         }
+    }
+
+    #[test]
+    fn cache_index_refreshes_after_assets_change_without_players() {
+        use bevy_animation_graph::core::{
+            animation_clip::GraphClip,
+            animation_graph::DEFAULT_OUTPUT_POSE,
+            animation_graph_player::AnimationGraphPlayer,
+            skeleton::Skeleton,
+            state_machine::high_level::StateMachine,
+        };
+        use crate::extensions::{SourceAnimationInputs, post_physics_animation::evaluate_players};
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<GraphClip>>()
+            .init_resource::<Assets<AnimationGraph>>()
+            .init_resource::<Assets<StateMachine>>()
+            .init_resource::<Assets<Skeleton>>()
+            .add_systems(Update, evaluate_players::<()>);
+
+        let mut graph = AnimationGraph::new();
+        let source = AnimationNode::new("source", CacheWeightProbe);
+        let cache = AnimationNode::new("original", SourceCachedPoseSaveNode::default());
+        let consumer = AnimationNode::new("consumer", SourceCachedPoseUseNode {
+            cache_node: "original".into(),
+        });
+        let cache_id = cache.id;
+        let consumer_id = consumer.id;
+        graph.add_node_parameter_edge(source.id, "Pose", cache.id, "Pose");
+        graph.add_output_data(DEFAULT_OUTPUT_POSE.into(), DataSpec::Pose);
+        graph.add_output_data_edge(consumer.id, "Pose", DEFAULT_OUTPUT_POSE);
+        for node in [source, cache, consumer] {
+            graph.add_node(node);
+        }
+        let graph = app.world_mut().resource_mut::<Assets<AnimationGraph>>().add(graph);
+        let spawn = |app: &mut App| {
+            let player = app
+                .world_mut()
+                .spawn((
+                    Name::new("root"),
+                    AnimationGraphPlayer::default().with_graph(graph.clone()),
+                    SourceAnimationInputs::default(),
+                ))
+                .id();
+            app.world_mut().spawn((Name::new("child"), ChildOf(player)));
+            player
+        };
+
+        let first = spawn(&mut app);
+        app.update();
+        let player = app.world().get::<AnimationGraphPlayer>(first).unwrap();
+        assert!(
+            player.get_default_output_pose().is_some(),
+            "initial cached pose failed: {:?}",
+            player.get_error(),
+        );
+        app.world_mut().despawn(first);
+        {
+            let mut assets = app.world_mut().resource_mut::<Assets<AnimationGraph>>();
+            let mut graph = assets.get_mut(&graph).unwrap();
+            graph.nodes.get_mut(&cache_id).unwrap().name = "updated".into();
+            let mut consumer = AnimationNode::new("consumer", SourceCachedPoseUseNode {
+                cache_node: "updated".into(),
+            });
+            consumer.id = consumer_id;
+            graph.nodes.insert(consumer_id, consumer);
+        }
+        app.update();
+        let second = spawn(&mut app);
+        app.update();
+        let player = app.world().get::<AnimationGraphPlayer>(second).unwrap();
+        assert!(
+            player.get_default_output_pose().is_some(),
+            "updated cached pose after idle asset change failed: {:?}",
+            player.get_error(),
+        );
+    }
+
+    #[test]
+    fn indexed_cache_names_preserve_first_match_and_asset_replacements() {
+        use bevy_animation_graph::core::skeleton::Skeleton;
+        use std::sync::Arc;
+
+        use crate::extensions::{SourceAnimationInputs, source_pose::SourceSkeletonLayouts};
+
+        let mut assets = Assets::<AnimationGraph>::default();
+        let mut graph = AnimationGraph::new();
+        for _ in 0..2 {
+            graph.add_node(AnimationNode::new(
+                "duplicate",
+                SourceCachedPoseSaveNode {
+                    cache_key: "shared".into(),
+                    ..default()
+                },
+            ));
+        }
+        let asset = assets.add(graph);
+        let skeletons = Assets::<Skeleton>::default();
+        let layouts = Arc::new(SourceSkeletonLayouts::new(&skeletons));
+        let inputs = SourceAnimationInputs::default();
+        let check = |assets: &Assets<AnimationGraph>, name: &str| {
+            let graph = assets.get(&asset).unwrap();
+            let expected = graph.nodes.values().next().unwrap().id;
+            let indices = Arc::new(PoseCacheIndices::new(assets));
+            inputs.evaluate_with_skeleton_layouts(
+                Entity::PLACEHOLDER,
+                &layouts,
+                None,
+                None,
+                None,
+                Some(&indices),
+                || {
+                    assert_eq!(named_cache_node(graph, name).unwrap().id, expected);
+                    assert_eq!(saved_pose_node(graph, "shared").unwrap().id, expected);
+                    assert!(named_cache_node(graph, "missing").is_none());
+                    assert!(saved_pose_node(graph, "missing").is_none());
+                    if name == "renamed" {
+                        assert!(named_cache_node(graph, "duplicate").is_none());
+                    }
+                    let temporary = graph.clone();
+                    assert_eq!(named_cache_node(&temporary, name).unwrap().id, expected);
+                },
+            );
+        };
+        check(&assets, "duplicate");
+        for node in assets.get_mut(&asset).unwrap().nodes.values_mut() {
+            node.name = "renamed".into();
+        }
+        check(&assets, "renamed");
     }
 
     #[test]

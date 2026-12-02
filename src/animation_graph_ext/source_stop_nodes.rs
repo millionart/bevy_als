@@ -3,16 +3,19 @@ use crate::extensions::animation_context::{
     pose_input_context_state,
 };
 use crate::extensions::gameplay_tag_blend::{GameplayTagBlendMode, advance_gameplay_tag_weights};
-use crate::extensions::mesh_space_layered_blend::blend_layered_source_poses;
+use crate::extensions::mesh_space_layered_blend::{
+    apply_mesh_space_layered_blend_with_weights, blend_layered_source_poses,
+};
 use crate::extensions::source_pose_nodes::{blend_list_pose_and_context, read_blend_list_child};
 use bevy::prelude::*;
 use bevy_animation_graph::core::{
     animation_graph::TimeUpdate,
     animation_node::{NodeLike, ReflectNodeLike},
     context::{new_context::NodeContext, spec_context::SpecContext},
-    edge_data::DataSpec,
+    edge_data::{DataSpec, bone_mask::BoneMaskType},
     errors::GraphError,
     pose::{BoneId, Pose, RootMotionDelta},
+    skeleton::Skeleton,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -213,6 +216,7 @@ pub struct SourceBranchFilter {
 struct SourceLayeredBoneData {
     skeleton: bevy::asset::AssetId<bevy_animation_graph::core::skeleton::Skeleton>,
     skeleton_tick: u32,
+    omitted_bones: Option<std::sync::Arc<bevy::platform::collections::HashSet<BoneId>>>,
     filters: Vec<Vec<(String, i32)>>,
     mask: bevy_animation_graph::core::edge_data::bone_mask::BoneMask,
     sources: bevy::platform::collections::HashMap<bevy_animation_graph::core::pose::BoneId, usize>,
@@ -230,6 +234,71 @@ impl SourceLayeredBoneData {
             (source, 1.0)
         } else {
             (source, weight)
+        }
+    }
+}
+
+fn blend_layered_fallback(
+    base: &mut Pose,
+    data: &SourceLayeredBoneData,
+    overlays: &[Option<Pose>],
+    weights: &[f32],
+    skeleton: &Skeleton,
+    mesh_space: bool,
+) {
+    let mut target = data.reference.clone();
+    let mut reference_weights = vec![0.0; target.bones.len()];
+    let default_weight = match data.mask.base() {
+        BoneMaskType::Positive => 0.0,
+        BoneMaskType::Negative => 1.0,
+    };
+    for (bone, index) in &target.paths {
+        let reference = target.bones[*index].clone();
+        if let Some(base_index) = base.paths.get(bone).copied() {
+            base.bones[base_index] = reference.overlay(&base.bones[base_index]);
+        } else {
+            base.add_bone(reference.clone(), *bone);
+        }
+        let (source, weight) = data.blend_input(*bone, weights);
+        reference_weights[*index] = if data.mask.contains_bone(*bone) {
+            weight
+        } else {
+            default_weight
+        };
+        if let Some(overlay) = overlays[source].as_ref().and_then(|pose| pose.get_bone(*bone)) {
+            target.bones[*index] = reference.overlay(overlay);
+        }
+    }
+    let weight = |bone: &BoneId| {
+        if let Some(index) = target.paths.get(bone) {
+            reference_weights[*index]
+        } else {
+            data.mask.bone_weight(bone)
+        }
+    };
+    if mesh_space {
+        apply_mesh_space_layered_blend_with_weights(
+            base, &target, 1.0, skeleton, &data.hierarchy, weight,
+        );
+    } else {
+        for (bone, index) in &base.paths {
+            let weight = weight(bone);
+            if weight <= 1e-5 {
+                continue;
+            }
+            if let Some(target) = target.get_bone(*bone) {
+                base.bones[*index] = if weight >= 1.0 - 1e-5 {
+                    target.clone()
+                } else {
+                    let mut blended = base.bones[*index]
+                        .scalar_mult(1.0 - weight)
+                        .linear_add(&target.scalar_mult(weight));
+                    blended.rotation = blended
+                        .rotation
+                        .map(crate::extensions::mesh_space_additive::normalize_pose_rotation);
+                    blended
+                };
+            }
         }
     }
 }
@@ -397,37 +466,49 @@ impl NodeLike for SourceLayeredBoneBlendNode {
             .collect::<Result<Vec<_>, _>>()?;
         let read_layer = |index, weight| {
             crate::extensions::interruptible_fsm::with_machine_weight(weight, || {
-                ctx.data_back(self.layer_pin(index).to_owned())
-            })?
-            .into_pose()
+                if preview {
+                    ctx.cached_data_back(self.layer_pin(index))?.as_pose()?;
+                    Ok(None)
+                } else {
+                    ctx.data_back(self.layer_pin(index))?.into_pose().map(Some)
+                }
+            })
         };
-        let mut overlays = vec![None; weights.len()];
+        let mut overlays = if preview { Vec::new() } else { vec![None; weights.len()] };
         if !self.update_base_pose_first {
             for (index, weight) in weights.iter().enumerate() {
-                if *weight > 1e-5 {
-                    overlays[index] = Some(read_layer(index, *weight)?);
+                if *weight > 1e-5
+                    && let Some(pose) = read_layer(index, *weight)?
+                {
+                    overlays[index] = Some(pose);
                 }
             }
         }
         let mut base = ctx.data_back(self.base_pose_pin.clone())?.into_pose()?;
         let mut context = pose_input_context_state(&ctx, &self.base_pose_pin).unwrap_or_default();
-        let mut precise_overlays = Vec::with_capacity(weights.len());
+        let mut precise_overlays = Vec::with_capacity(if preview { 0 } else { weights.len() });
         for (index, weight) in weights.iter().copied().enumerate() {
             if weight <= 1e-5 {
-                precise_overlays.push(None);
+                if !preview {
+                    precise_overlays.push(None);
+                }
                 continue;
             }
-            if self.update_base_pose_first {
-                overlays[index] = Some(read_layer(index, weight)?);
+            if self.update_base_pose_first
+                && let Some(pose) = read_layer(index, weight)?
+            {
+                overlays[index] = Some(pose);
             }
-            let overlay = overlays[index].as_ref().unwrap();
             let overlay_context = pose_input_context_state(&ctx, self.layer_pin(index));
-            precise_overlays.push(
-                overlay_context
-                    .as_ref()
-                    .and_then(|context| context.source_pose_for(overlay))
-                    .cloned(),
-            );
+            if !preview {
+                let overlay = overlays[index].as_ref().unwrap();
+                precise_overlays.push(
+                    overlay_context
+                        .as_ref()
+                        .and_then(|context| context.source_pose_for(overlay))
+                        .cloned(),
+                );
+            }
             if let Some(overlay_context) = overlay_context {
                 merge_sync_players(
                     &mut context.sync_players,
@@ -481,9 +562,13 @@ impl NodeLike for SourceLayeredBoneBlendNode {
                     })
                     .collect::<Vec<_>>();
                 let skeleton_tick = skeletons.last_changed().get();
+                let omitted_bones = crate::extensions::source_gameplay_tag_input::active_omitted_bones(
+                    base.skeleton.id(),
+                );
                 if bone_data.as_ref().is_none_or(|data| {
                     data.skeleton != base.skeleton.id()
                         || data.skeleton_tick != skeleton_tick
+                        || data.omitted_bones != omitted_bones
                         || data.filters.len() != filters.len()
                         || data.filters.iter().zip(&filters).any(|(cached, current)| {
                             cached
@@ -518,6 +603,7 @@ impl NodeLike for SourceLayeredBoneBlendNode {
                     bone_data = Some(std::sync::Arc::new(SourceLayeredBoneData {
                         skeleton: base.skeleton.id(),
                         skeleton_tick,
+                        omitted_bones,
                         filters: filters
                             .iter()
                             .map(|filters| {
@@ -573,45 +659,10 @@ impl NodeLike for SourceLayeredBoneBlendNode {
                     source.project_into(&mut base);
                     Some(Arc::new(source))
                 } else {
-                    let mut mask = data.mask.clone();
-                    let mut target = data.reference.clone();
-                    for (bone, index) in &target.paths {
-                        let reference = target.bones[*index].clone();
-                        if let Some(base_index) = base.paths.get(bone).copied() {
-                            base.bones[base_index] = reference.overlay(&base.bones[base_index]);
-                        } else {
-                            base.add_bone(reference.clone(), *bone);
-                        }
-                        let (source, weight) = data.blend_input(*bone, &weights);
-                        mask.update_bone_weight(*bone, weight);
-                        if let Some(overlay) = overlays[source]
-                            .as_ref()
-                            .and_then(|pose| pose.get_bone(*bone))
-                        {
-                            target.bones[*index] = reference.overlay(overlay);
-                        }
-                    }
-                    if self.mesh_space_rotation_blend {
-                        crate::extensions::mesh_space_layered_blend::apply_mesh_space_layered_blend_with_hierarchy(&mut base, &target, 1.0, &mask, skeleton, &data.hierarchy);
-                    } else {
-                        for (bone, index) in &base.paths {
-                            let weight = mask.bone_weight(bone);
-                            if weight <= 1e-5 {
-                                continue;
-                            }
-                            if let Some(target) = target.get_bone(*bone) {
-                                base.bones[*index] = if weight >= 1.0 - 1e-5 {
-                                    target.clone()
-                                } else {
-                                    let mut blended = base.bones[*index]
-                                        .scalar_mult(1.0 - weight)
-                                        .linear_add(&target.scalar_mult(weight));
-                                    blended.rotation = blended.rotation.map(crate::extensions::mesh_space_additive::normalize_pose_rotation);
-                                    blended
-                                };
-                            }
-                        }
-                    }
+                    blend_layered_fallback(
+                        &mut base, data, &overlays, &weights, skeleton,
+                        self.mesh_space_rotation_blend,
+                    );
                     None
                 };
                 base.root_motion = root_motion;
@@ -871,13 +922,65 @@ mod tests {
         base.skeleton = skeletons[1].clone();
         overlay.skeleton = skeletons[1].clone();
         let (different_skeleton, output) = world
-            .run_system_cached_with(evaluate, (0, graph, base, overlay))
+            .run_system_cached_with(evaluate, (0, graph.clone(), base.clone(), overlay.clone()))
             .unwrap();
         assert!(!std::sync::Arc::ptr_eq(&stable, &different_skeleton));
         assert_eq!(
             output.get_bone(child.id()).unwrap().translation.unwrap().y,
             6.0
         );
+
+        world
+            .resource_mut::<Assets<AnimationGraph>>()
+            .get_mut(&graph)
+            .unwrap()
+            .nodes
+            .get_mut(&blend.id)
+            .unwrap()
+            .inner = DynNodeLike::new(SourceLayeredBoneBlendNode {
+            branch_bones: vec!["child".into()],
+            blend_weight: 0.5,
+            mesh_space_rotation_blend: false,
+            ..default()
+        });
+        let (_, full) = world
+            .run_system_cached_with(evaluate, (0, graph.clone(), base.clone(), overlay.clone()))
+            .unwrap();
+        assert!(full.get_bone(child.id()).is_some());
+
+        let lod = crate::AlsAnimationLod::omitting_for_test(base.skeleton.id(), child.id());
+        let layouts = std::sync::Arc::new(
+            crate::extensions::source_pose::SourceSkeletonLayouts::default(),
+        );
+        let mut compact_overlay = overlay.clone();
+        assert_eq!(compact_overlay.paths.remove(&child.id()), Some(1));
+        compact_overlay.bones.pop();
+        let (_, reduced) = crate::extensions::SourceAnimationInputs::default()
+            .evaluate_with_skeleton_layouts(
+                Entity::PLACEHOLDER,
+                &layouts,
+                Some(&lod),
+                None,
+                None,
+                None,
+                || {
+                    world
+                        .run_system_cached_with(
+                            evaluate,
+                            (0, graph.clone(), base.clone(), compact_overlay),
+                        )
+                        .unwrap()
+                },
+            );
+        assert!(
+            reduced.get_bone(child.id()).is_none(),
+            "full-detail reference reinserted the omitted joint"
+        );
+
+        let (_, restored) = world
+            .run_system_cached_with(evaluate, (0, graph, base, overlay))
+            .unwrap();
+        assert_eq!(restored, full);
     }
 
     #[test]

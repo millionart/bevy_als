@@ -48,6 +48,7 @@ struct SourceEvaluation {
     animation_lod: Option<crate::AlsAnimationLod>,
     clip_samples: Option<Arc<SharedClipSamples>>,
     acl_animations: Option<AlsAclAnimations>,
+    pose_cache_indices: Option<Arc<super::source_cached_pose::PoseCacheIndices>>,
 }
 
 thread_local! {
@@ -169,7 +170,7 @@ impl SourceAnimationInputs {
     }
 
     pub fn evaluate<T>(&self, entity: Entity, evaluate: impl FnOnce() -> T) -> T {
-        self.evaluate_scoped(entity, None, None, None, None, evaluate)
+        self.evaluate_scoped(entity, None, None, None, None, None, evaluate)
     }
 
     pub(crate) fn evaluate_with_skeleton_layouts<T>(
@@ -179,6 +180,7 @@ impl SourceAnimationInputs {
         lod: Option<&crate::AlsAnimationLod>,
         clip_samples: Option<&Arc<SharedClipSamples>>,
         acl_animations: Option<&AlsAclAnimations>,
+        pose_cache_indices: Option<&Arc<super::source_cached_pose::PoseCacheIndices>>,
         evaluate: impl FnOnce() -> T,
     ) -> T {
         self.evaluate_scoped(
@@ -187,6 +189,7 @@ impl SourceAnimationInputs {
             lod.cloned(),
             clip_samples.cloned(),
             acl_animations.cloned(),
+            pose_cache_indices.cloned(),
             evaluate,
         )
     }
@@ -198,6 +201,7 @@ impl SourceAnimationInputs {
         animation_lod: Option<crate::AlsAnimationLod>,
         clip_samples: Option<Arc<SharedClipSamples>>,
         acl_animations: Option<AlsAclAnimations>,
+        pose_cache_indices: Option<Arc<super::source_cached_pose::PoseCacheIndices>>,
         evaluate: impl FnOnce() -> T,
     ) -> T {
         struct Restore(Option<SourceEvaluation>);
@@ -214,6 +218,7 @@ impl SourceAnimationInputs {
                 animation_lod,
                 clip_samples,
                 acl_animations,
+                pose_cache_indices,
             }))
         }));
         evaluate()
@@ -251,6 +256,12 @@ impl Plugin for SourceAnimationInputsPlugin {
 
 pub(crate) fn active_skeleton_layouts() -> Option<Arc<SourceSkeletonLayouts>> {
     EVALUATING.with_borrow(|active| active.as_ref()?.skeleton_layouts.clone())
+}
+
+pub(crate) fn with_pose_cache_indices<T>(
+    lookup: impl FnOnce(&super::source_cached_pose::PoseCacheIndices) -> T,
+) -> Option<T> {
+    EVALUATING.with_borrow(|active| active.as_ref()?.pose_cache_indices.as_deref().map(lookup))
 }
 
 fn current_inputs(entity: Entity) -> Option<SourceAnimationInputs> {

@@ -8,6 +8,7 @@ use bevy_animation_graph::core::{
         graph_context::{GraphState, QueryOutputTime},
         graph_context_arena::GraphContextId,
         new_context::NodeContext,
+        node_caches::CachedOutput,
         spec_context::SpecContext,
     },
     edge_data::DataSpec,
@@ -73,8 +74,22 @@ pub(crate) fn read_blend_list_child(
     reset: bool,
     children: &mut Vec<Vec<GraphContextId>>,
 ) -> Result<(Pose, Option<AnimationContextState>), GraphError> {
+    read_blend_list_child_with(ctx, pin, index, scoped, reset, children, |ctx, pin| {
+        ctx.data_back(pin)?.into_pose()
+    })
+}
+
+fn read_blend_list_child_with<T>(
+    ctx: &NodeContext,
+    pin: &str,
+    index: usize,
+    scoped: bool,
+    reset: bool,
+    children: &mut Vec<Vec<GraphContextId>>,
+    read: impl FnOnce(&NodeContext, &str) -> Result<T, GraphError>,
+) -> Result<(T, Option<AnimationContextState>), GraphError> {
     if !scoped {
-        let pose = ctx.data_back(pin)?.into_pose()?;
+        let pose = read(ctx, pin)?;
         return Ok((pose, pose_input_context_state(ctx, pin)));
     }
     let source = crate::extensions::animation_context::source_node_for_pose_input(ctx, pin)?;
@@ -132,13 +147,13 @@ pub(crate) fn read_blend_list_child(
     branch.context_mut().query_output_time =
         QueryOutputTime::from_key(ctx.graph_context.state_key, context_time_update(ctx)?);
     let child = branch.create_node_context(ctx.node_id);
-    let result = child.data_back(pin);
+    let result = read(&child, pin);
     for id in arena.get_ref().iter_context_ids().skip(previous_count) {
         if !contexts.contains(&id) {
             contexts.push(id);
         }
     }
-    Ok((result?.into_pose()?, pose_input_context_state(&child, pin)))
+    Ok((result?, pose_input_context_state(&child, pin)))
 }
 
 #[derive(Reflect, Clone, Copy, Debug, Default)]
@@ -533,32 +548,54 @@ impl NodeLike for SourceTwoWayBlendNode {
         };
         let first_weight = 1.0 - alpha;
         let evaluation_alpha = 1.0 - first_weight;
+        let weight_a = if b_is_relevant { first_weight } else { 1.0 };
+        let weight_b = if a_is_relevant { alpha } else { 1.0 };
         let mut child_contexts =
             std::mem::take(&mut ctx.state_mut::<SourceTwoWayBlendState>()?.child_contexts);
         crate::extensions::source_cached_pose::prewarm_input_cached_poses(
             &ctx,
             [
-                (
-                    "A".into(),
-                    if a_is_relevant {
-                        if b_is_relevant { first_weight } else { 1.0 }
-                    } else {
-                        0.0
-                    },
-                ),
-                (
-                    "B".into(),
-                    if b_is_relevant {
-                        if a_is_relevant { alpha } else { 1.0 }
-                    } else {
-                        0.0
-                    },
-                ),
+                ("A".into(), if a_is_relevant { weight_a } else { 0.0 }),
+                ("B".into(), if b_is_relevant { weight_b } else { 0.0 }),
             ],
         )?;
+        if a_is_relevant != b_is_relevant {
+            let (pin, index, reset) = if a_is_relevant {
+                ("A", 0, reset_a)
+            } else {
+                ("B", 1, reset_b)
+            };
+            let (output, input_context) =
+                crate::extensions::interruptible_fsm::with_machine_weight(1.0, || {
+                    read_blend_list_child_with(
+                        &ctx, pin, index, self.reset_child_on_activation, reset, &mut child_contexts,
+                        |ctx, pin| {
+                            let output: CachedOutput = ctx.cached_data_back(pin)?;
+                            output.as_pose()?;
+                            Ok(output)
+                        },
+                    )
+                })?;
+            let pose = output.as_pose()?;
+            let input_context = input_context.unwrap_or_default();
+            let source_pose = input_context.source_pose_for(pose).cloned();
+            ctx.set_time(pose.timestamp);
+            ctx.set_cached_data_fwd("Pose", output);
+            let mut contexts = [
+                (AnimationContextState::default(), weight_a),
+                (AnimationContextState::default(), weight_b),
+            ];
+            contexts[index].0 = input_context;
+            let mut context = blend_animation_contexts(contexts);
+            context.source_pose = source_pose;
+            let state = ctx.state_mut::<SourceTwoWayBlendState>()?;
+            state.context = context;
+            state.child_contexts = child_contexts;
+            return Ok(());
+        }
         let (base, context_a) = if a_is_relevant {
             crate::extensions::interruptible_fsm::with_machine_weight(
-                if b_is_relevant { first_weight } else { 1.0 },
+                weight_a,
                 || {
                     read_blend_list_child(
                         &ctx,
@@ -575,7 +612,7 @@ impl NodeLike for SourceTwoWayBlendNode {
         };
         let (overlay, context_b) = if b_is_relevant {
             crate::extensions::interruptible_fsm::with_machine_weight(
-                if a_is_relevant { alpha } else { 1.0 },
+                weight_b,
                 || {
                     read_blend_list_child(
                         &ctx,
@@ -591,21 +628,12 @@ impl NodeLike for SourceTwoWayBlendNode {
             (Pose::default(), None)
         };
         let mut contexts = [
-            (
-                context_a.unwrap_or_default(),
-                if b_is_relevant { first_weight } else { 1.0 },
-            ),
-            (
-                context_b.unwrap_or_default(),
-                if a_is_relevant { alpha } else { 1.0 },
-            ),
+            (context_a.unwrap_or_default(), weight_a),
+            (context_b.unwrap_or_default(), weight_b),
         ];
         let (pose, source_pose) = if !a_is_relevant {
             let source = contexts[1].0.source_pose_for(&overlay).cloned();
             (overlay, source)
-        } else if !b_is_relevant {
-            let source = contexts[0].0.source_pose_for(&base).cloned();
-            (base, source)
         } else {
             let weights = [first_weight, evaluation_alpha];
             let poses = [(base, weights[0]), (overlay, weights[1])];
@@ -1099,6 +1127,9 @@ fn blend_source_curve_context(
 pub struct SourceCurvesBlendNode {
     pub blend_amount: f32,
     pub blend_mode: SourceCurvesBlendMode,
+    /// Slot weights that must be idle before using the authored synchronization-preview base.
+    #[reflect(default)]
+    pub sync_preview_idle_slots: Vec<String>,
 }
 
 impl Default for SourceCurvesBlendNode {
@@ -1106,14 +1137,25 @@ impl Default for SourceCurvesBlendNode {
         Self {
             blend_amount: 1.0,
             blend_mode: default(),
+            sync_preview_idle_slots: Vec::new(),
         }
     }
 }
 
 impl NodeLike for SourceCurvesBlendNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let base = ctx.data_back("BasePose")?.into_pose()?;
-        let base_context = pose_input_context_state(&ctx, "BasePose").unwrap_or_default();
+        let use_preview_base = !self.sync_preview_idle_slots.is_empty()
+            && self.blend_mode == SourceCurvesBlendMode::Override
+            && self.blend_amount == 1.0
+            && crate::extensions::sync_group_phase::source_sync_preview(&ctx)
+            && self.sync_preview_idle_slots.iter().all(|key| {
+                ctx.graph_context.global_input_data.get(key).is_none_or(|weight| {
+                    weight.as_f32().is_ok_and(|weight| weight <= 0.0)
+                })
+            });
+        let base_pin = if use_preview_base { "SyncPreviewBase" } else { "BasePose" };
+        let base = ctx.data_back(base_pin)?.into_pose()?;
+        let base_context = pose_input_context_state(&ctx, base_pin).unwrap_or_default();
         let context = if self.blend_amount <= 1e-5 {
             base_context
         } else {
@@ -1138,6 +1180,9 @@ impl NodeLike for SourceCurvesBlendNode {
         ctx.add_input_data("BasePose", DataSpec::Pose)
             .add_input_data("CurvePose", DataSpec::Pose)
             .add_output_data("Pose", DataSpec::Pose);
+        if !self.sync_preview_idle_slots.is_empty() {
+            ctx.add_input_data("SyncPreviewBase", DataSpec::Pose);
+        }
         Ok(())
     }
 
@@ -1836,7 +1881,8 @@ fn resolved_curve_alpha(pin_value: Option<f32>, fallback: f32) -> f32 {
 
 impl NodeLike for SourceCurveModifyNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let pose = ctx.data_back(self.source_pose_pin.clone())?.into_pose()?;
+        let pose = ctx.cached_data_back(self.source_pose_pin.clone())?;
+        let timestamp = pose.as_pose()?.timestamp;
         let mut context = pose_input_context_state(&ctx, &self.source_pose_pin).unwrap_or_default();
         let curve_names = self.curve_pin_names();
         let filter = super::source_gameplay_tag_input::active_curve_filter();
@@ -1889,8 +1935,8 @@ impl NodeLike for SourceCurveModifyNode {
                 context.curves.insert(curve_name, value);
             }
         }
-        ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd("Pose", pose);
+        ctx.set_time(timestamp);
+        ctx.set_cached_data_fwd("Pose", pose);
         ctx.replace_state(context)?;
         Ok(())
     }
@@ -2290,6 +2336,7 @@ mod tests {
                             } else {
                                 SourceCurvesBlendMode::Accumulate
                             },
+                            ..default()
                         },
                     )
                 } else if dynamic {
@@ -3124,18 +3171,30 @@ mod tests {
                     .values()
                     .find(|node| node.name == "blend")
                     .unwrap();
+                let state_key = bevy_animation_graph::core::context::node_states::StateKey::Default;
                 assert_eq!(
                     arena
                         .get_toplevel()
                         .node_states
-                        .get::<SourceTwoWayBlendState>(
-                            blend.id,
-                            bevy_animation_graph::core::context::node_states::StateKey::Default
-                        )
+                        .get::<SourceTwoWayBlendState>(blend.id, state_key)
                         .unwrap()
                         .blend_alpha,
                     alpha
                 );
+                if !blend.try_inner_downcast_ref::<SourceTwoWayBlendNode>()
+                    .unwrap().reset_child_on_activation
+                {
+                    let active = if alpha == 0.0 { "A" } else { "B" };
+                    let input = graph.nodes.values().find(|node| node.name == active).unwrap();
+                    let cache = &arena.get_toplevel().node_caches;
+                    let Some(CachedOutput::Shared(input)) = cache.get_cached_output(input.id, state_key, "Pose") else {
+                        panic!("active child has a cached pose");
+                    };
+                    let Some(CachedOutput::Shared(output)) = cache.get_cached_output(blend.id, state_key, "Pose") else {
+                        panic!("single-child blend has a cached pose");
+                    };
+                    assert!(Arc::ptr_eq(output, input));
+                }
             }
             positions
         }
@@ -3544,6 +3603,100 @@ mod tests {
     }
 
     #[test]
+    fn layering_preview_base_keeps_the_normal_input_for_active_slots_and_publication() {
+        use bevy::platform::collections::HashMap;
+        use bevy_animation_graph::core::{
+            animation_clip::GraphClip,
+            animation_graph::AnimationGraph,
+            animation_node::AnimationNode,
+            context::{
+                deferred_gizmos::DeferredGizmos, graph_context::QueryOutputTime,
+                graph_context_arena::GraphContextArena, new_context::GraphContext,
+                system_resources::SystemResources,
+            },
+            edge_data::DataValue,
+            skeleton::Skeleton,
+            state_machine::high_level::StateMachine,
+            utils::testing::TestIoEnv,
+        };
+        use crate::extensions::{GlobalPoseInputNode, sync_group_phase::SOURCE_SYNC_RESOLVED};
+
+        fn query(
+            In((handle, preview, slot_weight)): In<(Handle<AnimationGraph>, bool, Option<f32>)>,
+            resources: SystemResources,
+        ) -> f32 {
+            let graph = resources.animation_graph_assets.get(&handle).unwrap();
+            let mut arena = GraphContextArena::new(handle.id());
+            let mut gizmos = DeferredGizmos::default();
+            let env = TestIoEnv::default();
+            let entities = HashMap::new();
+            let mut globals = HashMap::from([(
+                SOURCE_SYNC_RESOLVED.to_owned(),
+                DataValue::Bool(!preview),
+            )]);
+            for (key, timestamp) in [("BasePose", 1.0), ("SyncPreviewBase", 2.0), ("CurvePose", 3.0)] {
+                globals.insert(key.into(), DataValue::Pose(Pose { timestamp, ..default() }));
+            }
+            if let Some(weight) = slot_weight {
+                globals.insert("curves.weight".into(), DataValue::F32(weight));
+            }
+            let ctx = GraphContext::new(
+                arena.get_toplevel_id(),
+                graph,
+                &mut arena,
+                &resources,
+                &env,
+                Entity::PLACEHOLDER,
+                &entities,
+                &mut gizmos,
+                &globals,
+            );
+            graph.query_with_context(QueryOutputTime::None, ctx).unwrap()["Pose"]
+                .as_pose()
+                .unwrap()
+                .timestamp
+        }
+
+        let mut graph = AnimationGraph::new();
+        let blend = AnimationNode::new(
+            "layer curves",
+            SourceCurvesBlendNode {
+                blend_mode: SourceCurvesBlendMode::Override,
+                sync_preview_idle_slots: vec!["curves.weight".into()],
+                ..default()
+            },
+        );
+        graph.add_node(blend.clone());
+        for pin in ["BasePose", "SyncPreviewBase", "CurvePose"] {
+            let pose = AnimationNode::new(
+                pin,
+                GlobalPoseInputNode { key: pin.into(), output: "Pose".into() },
+            );
+            graph.add_node(pose.clone());
+            graph.add_node_parameter_edge(pose.id, "Pose", blend.id, pin);
+        }
+        graph.add_output_data("Pose".into(), DataSpec::Pose);
+        graph.add_output_data_edge(blend.id, "Pose", "Pose");
+        let mut world = World::new();
+        world.init_resource::<Assets<AnimationGraph>>();
+        world.init_resource::<Assets<GraphClip>>();
+        world.init_resource::<Assets<Skeleton>>();
+        world.init_resource::<Assets<StateMachine>>();
+        let handle = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
+        for (preview, slot, expected) in [
+            (true, None, 2.0),
+            (true, Some(0.0), 2.0),
+            (true, Some(0.25), 1.0),
+            (false, None, 1.0),
+        ] {
+            let actual = world
+                .run_system_cached_with(query, (handle.clone(), preview, slot))
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn source_curves_blend_preserves_source_modes() {
         let mut base = AnimationContextState::default();
         base.curves.insert("BaseOnly".into(), 0.25);
@@ -3873,6 +4026,43 @@ mod tests {
             node.value_pin_names(),
             vec!["CurveValues_0".to_owned(), "CurveValues_1".to_owned()]
         );
+    }
+
+    #[test]
+    fn source_curve_modify_publishes_the_input_pose_unchanged() {
+        use bevy_animation_graph::core::{
+            animation_graph::GraphInputPin,
+            pose::{BoneId, BonePose},
+            utils::testing::GraphTestHarness,
+        };
+
+        let mut pose = Pose {
+            timestamp: 0.625,
+            root_motion: Some(RootMotionDelta {
+                translation: Vec3::Z,
+                rotation: Quat::from_rotation_y(0.5),
+            }),
+            ..default()
+        };
+        pose.add_bone(
+            BonePose {
+                translation: Some(Vec3::X),
+                rotation: Some(Quat::from_rotation_z(0.95)),
+                scale: Some(Vec3::splat(1.2)),
+                weights: Some(vec![0.25, 0.75]),
+            },
+            BoneId::default(),
+        );
+        let node = SourceCurveModifyNode {
+            curve_name: "FootLeftIk".to_owned(),
+            alpha: 1.0,
+            ..default()
+        };
+        GraphTestHarness::node(node)
+            .with_const_input_data(GraphInputPin::passthrough("Source Pose"), pose.clone())
+            .with_const_input_data(GraphInputPin::passthrough("FootLeftIk"), 0.8_f32)
+            .when_queried()
+            .then_output_is("Pose", pose);
     }
 
     #[test]

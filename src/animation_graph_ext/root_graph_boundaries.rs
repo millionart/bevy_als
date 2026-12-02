@@ -4,7 +4,7 @@ use bevy::{asset::AssetId, math::DVec3};
 use bevy::prelude::*;
 use bevy_animation_graph::core::{
     animation_node::{NodeLike, ReflectNodeLike},
-    context::{new_context::NodeContext, spec_context::SpecContext},
+    context::{new_context::NodeContext, node_caches::CachedOutput, spec_context::SpecContext},
     edge_data::{DataSpec, DataValue},
     errors::GraphError,
     id::BoneId,
@@ -567,48 +567,36 @@ impl NodeLike for ControlRigBoundaryNode {
         if !meters_per_unit.is_finite() || meters_per_unit <= 0.0 {
             return Err(failure("rig length unit is invalid".to_owned()));
         }
+        let preview = super::sync_group_phase::source_sync_preview(&ctx);
         let lod_allows_rig = crate::extensions::source_gameplay_tag_input::active_lod_allows_control_rig(self.lod_threshold);
         let foot_locations =
             crate::extensions::source_gameplay_tag_input::active_rig_foot_locations_cm(
                 ctx.graph_context.root_entity,
             );
-        let inputs = self
-            .input_bindings
-            .iter()
-            .filter(|_| lod_allows_rig)
-            .map(|binding| {
-                let mut target = definition
-                    .externals
-                    .get(&binding.external)
-                    .cloned()
-                    .ok_or_else(|| {
-                        failure(format!(
-                            "external variable is missing: {}",
-                            binding.external
-                        ))
-                    })?;
-                target.path.extend_from_slice(&binding.path);
-                let foot_location =
-                    foot_locations.and_then(|locations| match binding.property.as_str() {
-                        "control_rig_input.foot_left_location" => Some(locations[0]),
-                        "control_rig_input.foot_right_location" => Some(locations[1]),
-                        _ => None,
-                    });
-                if let Some(location) = foot_location {
-                    let units_per_centimeter = 0.01 / meters_per_unit;
-                    return Ok((
-                        target,
-                        RigValue::Vector(location.as_dvec3() * units_per_centimeter),
-                    ));
-                }
+        let mut inputs = Vec::new();
+        for binding in self.input_bindings.iter().filter(|_| lod_allows_rig) {
+            let target = definition.externals.get(&binding.external).ok_or_else(|| {
+                failure(format!("external variable is missing: {}", binding.external))
+            })?;
+            let foot_location = foot_locations.and_then(|locations| match binding.property.as_str() {
+                "control_rig_input.foot_left_location" => Some(locations[0]),
+                "control_rig_input.foot_right_location" => Some(locations[1]),
+                _ => None,
+            });
+            let value = if let Some(location) = foot_location {
+                let units_per_centimeter = 0.01 / meters_per_unit;
+                RigValue::Vector(location.as_dvec3() * units_per_centimeter)
+            } else {
                 let value = source_input_data(&ctx, &binding.property)
                     .ok_or_else(|| GraphError::GlobalInputDataMissing(binding.property.clone()))?;
-                Ok((
-                    target,
-                    input_value(value, meters_per_unit).map_err(&failure)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, GraphError>>()?;
+                input_value(value, meters_per_unit).map_err(&failure)?
+            };
+            if !preview {
+                let mut target = target.clone();
+                target.path.extend_from_slice(&binding.path);
+                inputs.push((target, value));
+            }
+        }
         let game_world = match source_input_data(&ctx, RIG_GAME_WORLD_KEY) {
             Some(value) => value.as_bool()?,
             None => false,
@@ -621,7 +609,9 @@ impl NodeLike for ControlRigBoundaryNode {
             &ctx,
             &self.delta_seconds_key,
         )? as f64;
-        let query = lod_allows_rig.then(|| crate::extensions::source_gameplay_tag_input::active_rig_query_context(ctx.graph_context.root_entity)).flatten();
+        let query = (lod_allows_rig && !preview)
+            .then(|| crate::extensions::source_gameplay_tag_input::active_rig_query_context(ctx.graph_context.root_entity))
+            .flatten();
         let update = if self.internalize_time {
             context_time_update(&ctx)?
         } else {
@@ -632,7 +622,6 @@ impl NodeLike for ControlRigBoundaryNode {
         }
         let (mut pose, notify_aliases) =
             super::pre_rig_sharing::source_pose(&ctx, &self.pose_input, &update)?;
-        let preview = crate::extensions::sync_group_phase::source_sync_preview(&ctx);
         if !preview
             && self.transfer_input_pose
             && pose.bones.iter().all(|bone| {
@@ -686,45 +675,55 @@ impl NodeLike for ControlRigBoundaryNode {
             .skeleton_assets
             .get(&pose.skeleton)
             .ok_or(GraphError::SkeletonMissing(ctx.node_id))?;
-        let to_world = query
-            .as_ref()
-            .map(|query| query.context.to_world)
-            .unwrap_or_else(|| {
-                ctx.graph_context
-                    .resources
-                    .transform_query
-                    .get(ctx.graph_context.root_entity)
-                    .map(|(_, transform)| rig_transform(transform.compute_transform()))
-                    .unwrap_or_default()
-            });
-        let node_state = ctx.state_mut::<ControlRigNodeState>()?;
-        node_state.context = state;
-        node_state.lod_bypassed = !lod_allows_rig;
-        if !preview && lod_allows_rig {
-            let started = capture.then(std::time::Instant::now);
-            let result = self.solve(
-                definition,
-                node_state,
-                &mut pose,
-                skeleton,
-                &inputs,
-                game_world,
-                delta_seconds,
-                to_world,
-                query.as_ref(),
-                capture,
-            );
-            node_state.elapsed_seconds = started.map_or(0.0, |start| start.elapsed().as_secs_f64());
-            result.map_err(failure)?;
-        } else if !preview {
-            node_state.executed_steps = 0;
-            node_state.elapsed_seconds = 0.0;
-            node_state.calls.clear();
-            node_state.traces.clear();
+        if preview {
+            // Only the animation context is consumed in the isolated synchronization preview.
+            ctx.replace_state(ControlRigNodeState {
+                context: state,
+                lod_bypassed: !lod_allows_rig,
+                ..default()
+            })?;
+        } else {
+            let to_world = query
+                .as_ref()
+                .map(|query| query.context.to_world)
+                .unwrap_or_else(|| {
+                    ctx.graph_context
+                        .resources
+                        .transform_query
+                        .get(ctx.graph_context.root_entity)
+                        .map(|(_, transform)| rig_transform(transform.compute_transform()))
+                        .unwrap_or_default()
+                });
+            let node_state = ctx.state_mut::<ControlRigNodeState>()?;
+            node_state.context = state;
+            node_state.lod_bypassed = !lod_allows_rig;
+            if lod_allows_rig {
+                let started = capture.then(std::time::Instant::now);
+                let result = self.solve(
+                    definition,
+                    node_state,
+                    &mut pose,
+                    skeleton,
+                    &inputs,
+                    game_world,
+                    delta_seconds,
+                    to_world,
+                    query.as_ref(),
+                    capture,
+                );
+                node_state.elapsed_seconds = started.map_or(0.0, |start| start.elapsed().as_secs_f64());
+                result.map_err(failure)?;
+            } else {
+                node_state.executed_steps = 0;
+                node_state.elapsed_seconds = 0.0;
+                node_state.calls.clear();
+                node_state.traces.clear();
+            }
         }
         ctx.set_time(pose.timestamp);
-        ctx.set_data_fwd(OUT_POSE, pose.clone());
-        ctx.set_data_fwd(LEGACY_OUT_POSE, pose);
+        let output = CachedOutput::from(DataValue::from(pose));
+        ctx.set_cached_data_fwd(OUT_POSE, output.clone());
+        ctx.set_cached_data_fwd(LEGACY_OUT_POSE, output);
         Ok(())
     }
 
@@ -801,6 +800,7 @@ mod tests {
             SourceAnimationInputs::default().evaluate_with_skeleton_layouts(
                 Entity::PLACEHOLDER,
                 &layouts,
+                None,
                 None,
                 None,
                 None,

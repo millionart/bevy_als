@@ -5,7 +5,8 @@ use crate::extensions::{
     source_pose::SourcePose,
     source_sequence_player::sample_source_clip_pose,
 };
-use bevy::prelude::*;
+use bevy::{asset::AssetId, platform::collections::HashMap, prelude::*};
+use bevy_animation_graph::core::{animation_clip::GraphClip, pose::Pose, skeleton::Skeleton};
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
@@ -64,16 +65,27 @@ pub(crate) fn load_source_montage_assets(
     ));
 }
 
+pub(crate) type MontageReferences =
+    HashMap<(AssetId<GraphClip>, AssetId<Skeleton>), (Pose, Option<SourcePose>)>;
+
 pub(crate) fn sample_source_montage(
     name: &str,
     time: f32,
     assets: &SourceMontageAssets,
-    clips: &Assets<bevy_animation_graph::core::animation_clip::GraphClip>,
-    skeletons: &Assets<bevy_animation_graph::core::skeleton::Skeleton>,
-) -> Option<(
-    bevy_animation_graph::core::pose::Pose,
-    AnimationContextState,
-)> {
+    clips: &Assets<GraphClip>,
+    skeletons: &Assets<Skeleton>,
+) -> Option<(Pose, AnimationContextState)> {
+    sample_source_montage_with_references(name, time, assets, clips, skeletons, None)
+}
+
+pub(crate) fn sample_source_montage_with_references(
+    name: &str,
+    time: f32,
+    assets: &SourceMontageAssets,
+    clips: &Assets<GraphClip>,
+    skeletons: &Assets<Skeleton>,
+    references: Option<&mut MontageReferences>,
+) -> Option<(Pose, AnimationContextState)> {
     let settings = MONTAGES.get(name)?;
     let (clip, reference) = assets.0.get(name)?;
     let time = time.min(settings.duration);
@@ -83,12 +95,27 @@ pub(crate) fn sample_source_montage(
     let mut source_pose =
         skeleton.and_then(|skeleton| SourcePose::from_complete_pose(&pose, skeleton));
     if let Some(reference) = reference {
-        let reference = sample_source_clip_pose(clips.get(reference)?, 0.0, skeletons);
+        let reference_clip = clips.get(reference)?;
         let skeleton = skeleton?;
-        source_pose = SourcePose::from_complete_pose(&reference, skeleton)
-            .zip(source_pose)
-            .and_then(|(base, target)| source_pose_difference(&base, &target, skeleton, true));
-        pose = make_mesh_space_difference(&reference, &pose, skeleton);
+        let sample_reference = || {
+            let pose = sample_source_clip_pose(reference_clip, 0.0, skeletons);
+            let source = SourcePose::from_complete_pose(&pose, skeleton);
+            (pose, source)
+        };
+        let sampled;
+        let (reference_pose, reference_source) = if let Some(references) = references {
+            &*references
+                .entry((reference.id(), pose.skeleton.id()))
+                .or_insert_with(sample_reference)
+        } else {
+            sampled = sample_reference();
+            &sampled
+        };
+        source_pose = reference_source
+            .as_ref()
+            .zip(source_pose.as_ref())
+            .and_then(|(base, target)| source_pose_difference(base, target, skeleton, true));
+        pose = make_mesh_space_difference(reference_pose, &pose, skeleton);
         if let Some(source) = &source_pose {
             source.project_into(&mut pose);
         }

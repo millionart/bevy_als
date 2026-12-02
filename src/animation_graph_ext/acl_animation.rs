@@ -690,6 +690,7 @@ mod tests {
             None,
             None,
             Some(&animations),
+            None,
             || {
                 for sample in fixture.samples {
                     let pose = sample_source_clip_pose(&clip, sample.time, &skeletons);
@@ -754,6 +755,7 @@ mod tests {
             None,
             None,
             Some(animations),
+            None,
             || {
                 let curves =
                     sample_graph_clip_curves(player, Some(clip), &AlsPoseCurves::default(), 0.0);
@@ -819,6 +821,7 @@ mod tests {
             None,
             None,
             Some(animations),
+            None,
             || {
                 assert!(
                     sample_baked_additive_clip(idle, 0.0, skeletons, &reference, 0.1, false)

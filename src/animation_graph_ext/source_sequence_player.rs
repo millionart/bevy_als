@@ -1061,7 +1061,7 @@ mod tests {
         }).expect("installed source clips are loaded");
         let layouts = Arc::new(SourceSkeletonLayouts::new(skeletons));
         let cache = Arc::new(SharedClipSamples::default());
-        let sample = |entity, time| input.evaluate_with_skeleton_layouts(entity, &layouts, None, Some(&cache), None, || {
+        let sample = |entity, time| input.evaluate_with_skeleton_layouts(entity, &layouts, None, Some(&cache), None, None, || {
             shared_source_clip(clip, time, skeletons, ClipPoseKind::Absolute).unwrap()
         });
         let first = sample(owner, 0.2);

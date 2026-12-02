@@ -308,8 +308,8 @@ fn ab_als_input_writer(
         if let Some(skeleton) = skeletons.get(player.skeleton()) {
             write_animation_component_inputs(&mut player, skeleton);
         }
-        player.set_global_input_data("component.attach_parent_epoch", attachment_epoch);
-        player.set_global_input_data("component.attached_to_actor", attach_parent.is_some());
+        player.set_global_input_data_ref("component.attach_parent_epoch", attachment_epoch);
+        player.set_global_input_data_ref("component.attached_to_actor", attach_parent.is_some());
         let velocity_yaw_angle_view_space =
             source_velocity_yaw_angle_view_space(motion, view_yaw.0);
         let (forward, backward, left, right) =
@@ -332,17 +332,17 @@ fn ab_als_input_writer(
             .and_then(|value| value.as_f32().ok())
             .unwrap_or(view_degrees);
         if delta_seconds > 1e-8 {
-            player.set_global_input_data(
+            player.set_global_input_data_ref(
                 "view_state.yaw_speed",
                 (view_degrees - previous_view).abs() / delta_seconds,
             );
         }
-        player.set_global_input_data("view_state.rotation_yaw", view_degrees);
-        player.set_global_input_data(
+        player.set_global_input_data_ref("view_state.rotation_yaw", view_degrees);
+        player.set_global_input_data_ref(
             "movement_base.b_has_relative_rotation",
             motion.movement_base_snapshot.is_some(),
         );
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "movement_base.delta_yaw",
             if !virtual_time.is_paused() {
                 motion.movement_base_delta_yaw_degrees
@@ -352,7 +352,7 @@ fn ab_als_input_writer(
         );
         let body_degrees =
             crate::als::orientation::world_forward_to_yaw(*transform.forward()).to_degrees();
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "locomotion_state.input_yaw_angle_world_space",
             -motion.input_yaw_degrees,
         );
@@ -360,12 +360,12 @@ fn ab_als_input_writer(
             .gameplay_tag_input("locomotion_action")
             .is_some_and(|tag| tag.is_valid());
         if !action_active {
-            player.set_global_input_data(
+            player.set_global_input_data_ref(
                 "view_state.yaw_angle",
                 crate::turn_layer::character_turn_angle_from_radians(view_yaw.0, body_degrees),
             );
         }
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "locomotion_state.scale_world_space",
             avatar_transform.to_scale_rotation_translation().0.y,
         );
@@ -373,12 +373,12 @@ fn ab_als_input_writer(
             .get_context_arena()
             .is_none_or(|arena| arena.frame_index() == 0)
             || tick.is_some_and(|tick| tick.pending_update);
-        player.set_global_input_data("animation.pending_update", pending_update);
-        player.set_global_input_data(
+        player.set_global_input_data_ref("animation.pending_update", pending_update);
+        player.set_global_input_data_ref(
             "locomotion_state.velocity_world_space",
             motion.world_velocity,
         );
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "locomotion_state.rotation_quaternion_world_space",
             if attach_parent.is_some() {
                 transform.rotation()
@@ -386,7 +386,7 @@ fn ab_als_input_writer(
                 local.rotation
             },
         );
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "locomotion_state.acceleration_world_space",
             if pending_update || delta_seconds <= 1e-8 {
                 Vec3::ZERO
@@ -394,13 +394,13 @@ fn ab_als_input_writer(
                 motion.world_acceleration * (time.delta_secs() / delta_seconds)
             },
         );
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "locomotion_state.max_acceleration",
             dynamics.map_or(params.acceleration.max_acceleration, |value| {
                 value.0.acceleration
             }),
         );
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "locomotion_state.max_braking_deceleration",
             if locomotion == Some(&LocomotionState::Custom) {
                 0.0
@@ -432,7 +432,7 @@ fn ab_als_input_writer(
                     >= 1.0 - 1e-5,
             ),
         ] {
-            player.set_global_input_data(key, value);
+            player.set_global_input_data_ref(key, value);
         }
         for (side, foot) in [
             ("left", feet.map(|state| &state.left)),
@@ -493,7 +493,7 @@ fn ab_als_input_writer(
         ] {
             crate::extensions::source_instance::set_source_frame_input(&mut player, key, value);
         }
-        player.set_global_input_data(
+        player.set_global_input_data_ref(
             "als_standing_gait_is_sprinting",
             (*gait == Gait::Sprinting) as u8 as f32,
         );
@@ -538,7 +538,7 @@ fn ab_als_input_writer(
             avatar_transform.to_scale_rotation_translation().0.y,
             params.crouch.animated_crouch_speed,
         )) {
-            player.set_global_input_data(key, value);
+            player.set_global_input_data_ref(key, value);
         }
         for (key, value) in [
             ("grounded_state.movement_direction.b_forward", forward),
@@ -554,7 +554,7 @@ fn ab_als_input_writer(
         .into_iter()
         .chain(source_locomotion_flags(has_input, animation_speed))
         {
-            player.set_global_input_data(key, value);
+            player.set_global_input_data_ref(key, value);
         }
         set_source_slot_defaults(&mut player);
     }
