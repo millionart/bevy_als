@@ -1099,6 +1099,9 @@ fn blend_source_curve_context(
 pub struct SourceCurvesBlendNode {
     pub blend_amount: f32,
     pub blend_mode: SourceCurvesBlendMode,
+    /// Slot weights that must be idle before using the authored synchronization-preview base.
+    #[reflect(default)]
+    pub sync_preview_idle_slots: Vec<String>,
 }
 
 impl Default for SourceCurvesBlendNode {
@@ -1106,14 +1109,25 @@ impl Default for SourceCurvesBlendNode {
         Self {
             blend_amount: 1.0,
             blend_mode: default(),
+            sync_preview_idle_slots: Vec::new(),
         }
     }
 }
 
 impl NodeLike for SourceCurvesBlendNode {
     fn update(&self, mut ctx: NodeContext) -> Result<(), GraphError> {
-        let base = ctx.data_back("BasePose")?.into_pose()?;
-        let base_context = pose_input_context_state(&ctx, "BasePose").unwrap_or_default();
+        let use_preview_base = !self.sync_preview_idle_slots.is_empty()
+            && self.blend_mode == SourceCurvesBlendMode::Override
+            && self.blend_amount == 1.0
+            && crate::extensions::sync_group_phase::source_sync_preview(&ctx)
+            && self.sync_preview_idle_slots.iter().all(|key| {
+                ctx.graph_context.global_input_data.get(key).is_none_or(|weight| {
+                    weight.as_f32().is_ok_and(|weight| weight <= 0.0)
+                })
+            });
+        let base_pin = if use_preview_base { "SyncPreviewBase" } else { "BasePose" };
+        let base = ctx.data_back(base_pin)?.into_pose()?;
+        let base_context = pose_input_context_state(&ctx, base_pin).unwrap_or_default();
         let context = if self.blend_amount <= 1e-5 {
             base_context
         } else {
@@ -1138,6 +1152,9 @@ impl NodeLike for SourceCurvesBlendNode {
         ctx.add_input_data("BasePose", DataSpec::Pose)
             .add_input_data("CurvePose", DataSpec::Pose)
             .add_output_data("Pose", DataSpec::Pose);
+        if !self.sync_preview_idle_slots.is_empty() {
+            ctx.add_input_data("SyncPreviewBase", DataSpec::Pose);
+        }
         Ok(())
     }
 
@@ -2290,6 +2307,7 @@ mod tests {
                             } else {
                                 SourceCurvesBlendMode::Accumulate
                             },
+                            ..default()
                         },
                     )
                 } else if dynamic {
@@ -3541,6 +3559,100 @@ mod tests {
                 .abs()
                 < 0.999
         );
+    }
+
+    #[test]
+    fn layering_preview_base_keeps_the_normal_input_for_active_slots_and_publication() {
+        use bevy::platform::collections::HashMap;
+        use bevy_animation_graph::core::{
+            animation_clip::GraphClip,
+            animation_graph::AnimationGraph,
+            animation_node::AnimationNode,
+            context::{
+                deferred_gizmos::DeferredGizmos, graph_context::QueryOutputTime,
+                graph_context_arena::GraphContextArena, new_context::GraphContext,
+                system_resources::SystemResources,
+            },
+            edge_data::DataValue,
+            skeleton::Skeleton,
+            state_machine::high_level::StateMachine,
+            utils::testing::TestIoEnv,
+        };
+        use crate::extensions::{GlobalPoseInputNode, sync_group_phase::SOURCE_SYNC_RESOLVED};
+
+        fn query(
+            In((handle, preview, slot_weight)): In<(Handle<AnimationGraph>, bool, Option<f32>)>,
+            resources: SystemResources,
+        ) -> f32 {
+            let graph = resources.animation_graph_assets.get(&handle).unwrap();
+            let mut arena = GraphContextArena::new(handle.id());
+            let mut gizmos = DeferredGizmos::default();
+            let env = TestIoEnv::default();
+            let entities = HashMap::new();
+            let mut globals = HashMap::from([(
+                SOURCE_SYNC_RESOLVED.to_owned(),
+                DataValue::Bool(!preview),
+            )]);
+            for (key, timestamp) in [("BasePose", 1.0), ("SyncPreviewBase", 2.0), ("CurvePose", 3.0)] {
+                globals.insert(key.into(), DataValue::Pose(Pose { timestamp, ..default() }));
+            }
+            if let Some(weight) = slot_weight {
+                globals.insert("curves.weight".into(), DataValue::F32(weight));
+            }
+            let ctx = GraphContext::new(
+                arena.get_toplevel_id(),
+                graph,
+                &mut arena,
+                &resources,
+                &env,
+                Entity::PLACEHOLDER,
+                &entities,
+                &mut gizmos,
+                &globals,
+            );
+            graph.query_with_context(QueryOutputTime::None, ctx).unwrap()["Pose"]
+                .as_pose()
+                .unwrap()
+                .timestamp
+        }
+
+        let mut graph = AnimationGraph::new();
+        let blend = AnimationNode::new(
+            "layer curves",
+            SourceCurvesBlendNode {
+                blend_mode: SourceCurvesBlendMode::Override,
+                sync_preview_idle_slots: vec!["curves.weight".into()],
+                ..default()
+            },
+        );
+        graph.add_node(blend.clone());
+        for pin in ["BasePose", "SyncPreviewBase", "CurvePose"] {
+            let pose = AnimationNode::new(
+                pin,
+                GlobalPoseInputNode { key: pin.into(), output: "Pose".into() },
+            );
+            graph.add_node(pose.clone());
+            graph.add_node_parameter_edge(pose.id, "Pose", blend.id, pin);
+        }
+        graph.add_output_data("Pose".into(), DataSpec::Pose);
+        graph.add_output_data_edge(blend.id, "Pose", "Pose");
+        let mut world = World::new();
+        world.init_resource::<Assets<AnimationGraph>>();
+        world.init_resource::<Assets<GraphClip>>();
+        world.init_resource::<Assets<Skeleton>>();
+        world.init_resource::<Assets<StateMachine>>();
+        let handle = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
+        for (preview, slot, expected) in [
+            (true, None, 2.0),
+            (true, Some(0.0), 2.0),
+            (true, Some(0.25), 1.0),
+            (false, None, 1.0),
+        ] {
+            let actual = world
+                .run_system_cached_with(query, (handle.clone(), preview, slot))
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
