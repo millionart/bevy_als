@@ -1077,7 +1077,7 @@ pub enum SourceCurvesBlendMode {
 
 fn blend_source_curve_context(
     mut base: AnimationContextState,
-    curve: &AnimationContextState,
+    curve: AnimationContextState,
     blend_amount: f32,
     blend_mode: SourceCurvesBlendMode,
 ) -> AnimationContextState {
@@ -1095,7 +1095,7 @@ fn blend_source_curve_context(
     }
     let relevant_asset = select_relevant_asset([
         (base.relevant_asset.clone(), 1.0),
-        (curve.relevant_asset.clone(), blend_amount),
+        (curve.relevant_asset, blend_amount),
     ]);
     match blend_mode {
         SourceCurvesBlendMode::Accumulate => {
@@ -1107,11 +1107,15 @@ fn blend_source_curve_context(
             base
         }
         SourceCurvesBlendMode::Override => AnimationContextState {
-            curves: curve
-                .curves
-                .iter()
-                .map(|(name, value)| (name.clone(), value * blend_amount))
-                .collect(),
+            curves: if blend_amount == 1.0 {
+                curve.curves
+            } else {
+                curve
+                    .curves
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value * blend_amount))
+                    .collect()
+            },
             relevant_asset,
             curves_are_authoritative: curve.curves_are_authoritative,
             sync_players: base.sync_players,
@@ -1168,7 +1172,7 @@ impl NodeLike for SourceCurvesBlendNode {
             .into_pose()?;
             blend_source_curve_context(
                 base_context,
-                &pose_input_context_state(&ctx, "CurvePose").unwrap_or_default(),
+                pose_input_context_state(&ctx, "CurvePose").unwrap_or_default(),
                 self.blend_amount,
                 self.blend_mode,
             )
@@ -3700,6 +3704,35 @@ mod tests {
     }
 
     #[test]
+    fn full_curve_override_shares_values_until_written() {
+        let mut base = AnimationContextState::default();
+        base.curves.insert("BaseOnly".into(), 0.25);
+        let mut curve = AnimationContextState::default();
+        let name = crate::extensions::SourceCurveName::from("Overlay");
+        curve.curves.insert(name.clone(), 0.75);
+        curve.curves_are_authoritative = true;
+
+        let fractional = 1.0_f32.next_down();
+        let weighted = blend_source_curve_context(
+            base.clone(),
+            curve.clone(),
+            fractional,
+            SourceCurvesBlendMode::Override,
+        );
+        assert_eq!(weighted.curves[&name], 0.75 * fractional);
+
+        let input = curve.curves.clone();
+        let mut output =
+            blend_source_curve_context(base, curve, 1.0, SourceCurvesBlendMode::Override);
+        assert!(std::ptr::eq(&*output.curves, &*input));
+        assert_eq!(output.curves.len(), 1);
+        assert!(output.curves_are_authoritative);
+        output.curves.insert(name.clone(), 0.5);
+        assert_eq!(input[&name], 0.75);
+        assert_eq!(output.curves[&name], 0.5);
+    }
+
+    #[test]
     fn source_curves_blend_preserves_source_modes() {
         let mut base = AnimationContextState::default();
         base.curves.insert("BaseOnly".into(), 0.25);
@@ -3709,7 +3742,7 @@ mod tests {
         curve.curves.insert("sHaReD".into(), 0.6);
         let accumulated = blend_source_curve_context(
             base.clone(),
-            &curve,
+            curve.clone(),
             0.5,
             SourceCurvesBlendMode::Accumulate,
         );
@@ -3728,7 +3761,7 @@ mod tests {
                 < 1e-6
         );
         let overridden =
-            blend_source_curve_context(base, &curve, 0.5, SourceCurvesBlendMode::Override);
+            blend_source_curve_context(base, curve, 0.5, SourceCurvesBlendMode::Override);
         assert_eq!(
             overridden
                 .curves
@@ -3779,7 +3812,7 @@ mod tests {
                     }),
                     ..default()
                 };
-                let result = blend_source_curve_context(base, &curve, 0.5, mode);
+                let result = blend_source_curve_context(base, curve, 0.5, mode);
                 let clock = result.relevant_asset.unwrap();
                 assert_eq!(
                     clock.duration, expected_duration,
