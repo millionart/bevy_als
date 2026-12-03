@@ -390,11 +390,21 @@ mod tests {
             ),
             ..default()
         };
+        // UE normalizes with a refined reciprocal-square-root estimate on ARM64.
+        #[cfg(target_arch = "aarch64")]
         let expected = DQuat::from_xyzw(
             3.106743822773938e-8,
             -4.622314677328079e-8,
             0.5396964419396865,
             0.8418596976679885,
+        );
+        // UE 5.8.4 Win64 BlendPosesPerBoneFilter, identical with ISPC on or off.
+        #[cfg(not(target_arch = "aarch64"))]
+        let expected = DQuat::from_xyzw(
+            3.106743822773942e-8,
+            -4.622314677328085e-8,
+            0.5396964419396872,
+            0.8418596976679896,
         );
         let result = blend_local_transform(base, target, 0.27).rotation;
         #[cfg(target_arch = "aarch64")]
@@ -403,6 +413,22 @@ mod tests {
         assert!(result.abs_diff_eq(expected, 1e-15));
         assert_eq!(blend_local_transform(base, target, 0.0), base);
         assert_eq!(blend_local_transform(base, target, 1.0), target);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn local_layered_half_turn_uses_the_native_arc_at_zero_dot() {
+        let start = DQuat::from_xyzw(1.0, 2.0, 3.0, 4.0).normalize();
+        // A half turn about local Y. Each pair of dot-product terms cancels exactly.
+        let half_turn = DQuat::from_xyzw(-start.z, start.w, start.x, -start.y);
+        for (end, signed_start) in [
+            (half_turn, start),
+            ((half_turn - start * 1e-10).normalize(), -start),
+        ] {
+            let expected = (signed_start + end).normalize();
+            let result = interpolate_rotation(start, end, 0.5);
+            assert!(result.abs_diff_eq(expected, 1e-15), "{result:?} vs {expected:?}");
+        }
     }
 
     #[test]

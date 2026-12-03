@@ -46,6 +46,10 @@ pub(crate) fn source_quaternion_product(a: DQuat, b: DQuat) -> DQuat {
 
 pub(crate) fn interpolate_rotation(start: DQuat, end: DQuat, alpha: f32) -> DQuat {
     let alpha = f64::from(alpha);
+    // Win64 rounds the X/Z and Y/W products separately. An FMA residual can flip a half-turn.
+    #[cfg(target_arch = "x86_64")]
+    let dot = (start.x * end.x + start.z * end.z) + (start.y * end.y + start.w * end.w);
+    #[cfg(not(target_arch = "x86_64"))]
     let dot = start.z.mul_add(end.z, start.x * end.x) + start.w.mul_add(end.w, start.y * end.y);
     let bias = if dot < 0.0 { -1.0 } else { 1.0 };
     let left = start.to_array();

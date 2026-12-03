@@ -1695,6 +1695,13 @@ mod tests {
 
     #[test]
     fn mantle_initial_root_inverse_uses_the_full_actor_transform() {
+        let max_angle = f64::from(1e-4_f32);
+        // acos of an f32 dot can report a rotation even for two identical unit quaternions.
+        let angle_error_radians = |actual: Quat, expected: Quat| {
+            assert!(actual.is_normalized() && expected.is_normalized());
+            let delta = actual.as_dquat().conjugate() * expected.as_dquat();
+            2.0 * delta.xyz().length().atan2(delta.w.abs())
+        };
         let root = Transform::from_xyz(0.4, 0.8, -0.3).with_rotation(Quat::from_euler(
             EulerRot::YXZ,
             0.25,
@@ -1741,13 +1748,13 @@ mod tests {
                         "relative={relative_location} scale={scale:?} pitch={pitch} roll={roll} actual={:?} expected={expected_position:?}",
                         warp.translation
                     );
-                    assert!(warp.rotation.angle_between(expected_rotation) < 1e-4);
+                    assert!(angle_error_radians(warp.rotation, expected_rotation) < max_angle);
                     let twist = Quat::from_xyzw(0.0, expected_rotation.y, 0.0, expected_rotation.w)
                         .normalize();
                     let expected_actor = expected_position + twist * root.translation;
                     let actor = state.target_actor_transform_at(0.0, root);
                     assert!(actor.translation.abs_diff_eq(expected_actor, 1e-5));
-                    assert!(actor.rotation.angle_between(twist * root.rotation) < 1e-4);
+                    assert!(angle_error_radians(actor.rotation, twist * root.rotation) < max_angle);
                 }
             }
         }

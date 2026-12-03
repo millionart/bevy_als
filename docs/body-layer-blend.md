@@ -48,4 +48,7 @@ All 34,375 final bone-frames matched by name over 430 frames, including 105 movi
 
 ## Repository regression checks
 
-The Windows run with the repository lockfile passed 1,815 unit tests, including both new body-layer tests. All 47 integration tests passed. Two unit assertions also failed in targeted runs of the original test bodies at `cd1d1a1`: `mantle_initial_root_inverse_uses_the_full_actor_transform` and `local_layered_rotation_preserves_native_double_interpolation`. The assertion text and numeric thresholds matched between revisions.
+The follow-up Win64 run passed all 1,818 unit tests and all 47 integration tests. Two numerical assertions had also failed at the pre-fusion revision `cd1d1a1`.
+
+- Mantling now measures the shortest-arc angle from the relative quaternion in double precision. In the first failing case, two bit-identical f32 quaternions had a dot product of 0.9999999404 and the old measurement reported 0.000690534 rad. The original 0.0001 rad limit is preserved. Across 24 samples of the shipped High, Low Left and Low Right mantles, the final actor transforms differed from UE 5.8.4 by at most 0.754 µm and 7.41e-8 rad.
+- The original local blend at weight 0.27f matches Win64 per component. The ARM64 normalization reference differs by 1.11e-15 on W. The test now uses the native Win64 reference for the square-root path and retains both the 1e-15 component limit and the exact ARM64 check. A separate half-turn exposed an x86-64 runtime difference. UE rounds the products before its pairwise dot sum, whereas a fused multiply-add could select the opposite arc at zero. Across 233 inputs the corrected port was within 2.23e-16 per component of both UE local per-bone paths, with ISPC enabled and disabled.
